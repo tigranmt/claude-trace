@@ -170,3 +170,47 @@ test('the pane shows the backfilled session and a live call, on every surface', 
     await ui.unmount()
   }
 })
+
+test('the folder button opens the complete path, never the shortened one', async ($, on) => {
+  const clock = mock.clock(on)
+  await clock.set(T0 + 60_000)
+  const longDir = `/Users/me/${'very-long-folder-name/'.repeat(6)}scripts`
+  const longPath = `${longDir}/build.py`
+  const ran: string[][] = []
+  const gone = new Set<string>()
+  on('command.register', () => ({ value: { command: 'trace' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.info', () => ({ value: { transcriptPath: '/t/s.jsonl', platform: 'macos' } }))
+  on('session.usage', () => ({ value: { startedAt: T0, rateLimits: [], context: { window: 1 } } }))
+  on('fs.read', () => ({ value: '' }))
+  on('fs.stat', (_, e) => {
+    const path = String((e as { path?: string }).path ?? '')
+    if (gone.has(path)) throw new Error('ENOENT')
+    return { value: { kind: path === longPath ? 'file' : 'dir', size: 1, mtimeMs: 0, isLink: false, realPath: path } }
+  })
+  on('process.run', (_, e) => {
+    ran.push([...e.argv])
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('tool.call', () => ({ result: {} }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(50)
+  await $.tool.call({ tool: 'Bash', command: `python3 ${longPath}` })
+
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 40 }, surface: 'desktop' })
+  // The row shows a shortened folder...
+  expect(await ui.find({ type: 'Text', text: longDir })).toBeUndefined()
+  // ...but the button opens the whole path.
+  await ui.press({ key: `reveal-${longPath}` })
+  expect(ran.at(-1)).toEqual(['open', '-R', longPath])
+
+  // Once the file is gone, the nearest folder that exists opens instead.
+  gone.add(longPath)
+  gone.add(longDir)
+  await ui.press({ key: `reveal-${longPath}` })
+  expect(ran.at(-1)).toEqual(['open', longDir.slice(0, longDir.lastIndexOf('/'))])
+  await ui.unmount()
+})

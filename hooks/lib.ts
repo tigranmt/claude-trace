@@ -559,6 +559,20 @@ export function revealArgv(platform: Platform, path: string): string[] {
   }
 }
 
+/** argv that opens a folder itself in the OS file manager. */
+export function openDirArgv(platform: Platform, dir: string): string[] {
+  switch (platform) {
+    case 'macos':
+      return ['open', dir]
+    case 'windows':
+      return ['explorer.exe', dir.replace(/\//g, '\\')]
+    case 'wsl':
+      return ['explorer.exe', dir]
+    default:
+      return ['xdg-open', dir]
+  }
+}
+
 /** argv that opens `path` with its default application. */
 export function openArgv(platform: Platform, path: string): string[] {
   switch (platform) {

@@ -34,6 +34,7 @@ import {
   pathsOf,
   pct,
   pushTop,
+  openDirArgv,
   revealArgv,
   spark,
   fit,
@@ -228,13 +229,37 @@ async function osPath($: EngineInterface, path: string): Promise<string> {
   }
 }
 
-async function reveal($: EngineInterface, path: string) {
-  const p = await osPath($, path)
-  let ok = await run($, revealArgv(platform, p))
-  if (!ok && (platform === 'linux' || platform === 'unknown')) {
-    ok = await run($, ['gio', 'open', dirName(path)])
+async function exists($: EngineInterface, path: string): Promise<boolean> {
+  try {
+    await $.fs.stat(path)
+    return true
+  } catch {
+    return false
   }
-  $.ui.toast(ok ? `Opened folder of ${baseName(path)}` : `Could not open ${dirName(path)}`)
+}
+
+/**
+ * Opens the file manager at `path`, always the complete path (the list only
+ * draws a shortened copy). A file that is gone (moved, renamed, deleted)
+ * opens its nearest folder that still exists instead.
+ */
+async function reveal($: EngineInterface, path: string) {
+  if (await exists($, path)) {
+    let ok = await run($, revealArgv(platform, await osPath($, path)))
+    if (!ok && (platform === 'linux' || platform === 'unknown')) {
+      ok = await run($, ['gio', 'open', dirName(path)])
+    }
+    $.ui.toast(ok ? `Opened the folder of ${baseName(path)}` : `Could not open the folder of ${baseName(path)}`)
+    return
+  }
+  let dir = dirName(path)
+  while (dir !== dirName(dir) && !(await exists($, dir))) dir = dirName(dir)
+  const ok = (await exists($, dir)) && (await run($, openDirArgv(platform, await osPath($, dir))))
+  $.ui.toast(
+    ok
+      ? `${baseName(path)} no longer exists; opened ${baseName(dir) || dir}, the nearest folder that does`
+      : `${baseName(path)} no longer exists, nor any folder above it`,
+  )
 }
 
 async function copy($: EngineInterface, text: string, surface: Parameters<EngineInterface['ui']['copy']>[0]['surface'], what: string) {
@@ -568,24 +593,33 @@ export const register: Register = on => {
 
     // ------------------------------------------------ files
     const opColor: Record<string, string> = { read: C.cyan, edit: C.amber, write: C.green, exec: C.rose, shell: C.pink }
-    const fileRows = (files ?? []).map(f => (
-      <Box flexDirection="row" justifyContent="space-between" gap={1}>
-        <Box flexDirection="column" flexShrink={1}>
-          <Text wrap="truncate-end">
-            {f.isScript ? <Text color={C.rose}>▶ </Text> : <Text dimColor>• </Text>}
-            <Text bold>{baseName(f.path)}</Text>
-            {f.ops.map(o => (
-              <Text color={opColor[o] ?? C.slate}>{` ${o}`}</Text>
-            ))}
-            {f.count > 1 ? <Text dimColor>{` ×${f.count}`}</Text> : null}
-          </Text>
-          <Text dimColor wrap="truncate-start">
-            {dirName(f.path)}
-          </Text>
+    // As in the session file row: text is cut to the room left of the button
+    // before it is drawn, so a long name or folder never pushes the button out.
+    const fileRoom = Math.max(12, inner - 4)
+    const fileRows = (files ?? []).map(f => {
+      const tail = `${f.ops.map(o => ` ${o}`).join('')}${f.count > 1 ? ` ×${f.count}` : ''}`
+      const name = trimMiddle(baseName(f.path), Math.max(8, fileRoom - 2 - tail.length))
+      return (
+        <Box flexDirection="row" justifyContent="space-between" gap={1}>
+          <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+            <Text wrap="truncate-end">
+              {f.isScript ? <Text color={C.rose}>▶ </Text> : <Text dimColor>• </Text>}
+              <Text bold>{name}</Text>
+              {f.ops.map(o => (
+                <Text color={opColor[o] ?? C.slate}>{` ${o}`}</Text>
+              ))}
+              {f.count > 1 ? <Text dimColor>{` ×${f.count}`}</Text> : null}
+            </Text>
+            <Text dimColor wrap="truncate-middle">
+              {trimMiddle(dirName(f.path), fileRoom)}
+            </Text>
+          </Box>
+          <Box flexShrink={0}>
+            <Button key={`reveal-${f.path}`} plain label="📂" onPress={() => reveal($, f.path)} />
+          </Box>
         </Box>
-        <Button key={`reveal-${f.path}`} plain label="📂" onPress={() => reveal($, f.path)} />
-      </Box>
-    ))
+      )
+    })
     const filesCard = card(
       '📄 FILES TOUCHED',
       C.amber,
