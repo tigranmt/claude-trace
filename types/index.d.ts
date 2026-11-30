@@ -83,7 +83,7 @@ export type TraceUsage = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'session-trace': {
+    'cc-trace': {
       tasks: Shaped<TraceTask[]>
       stats: Shaped<TraceTaskStats>
       files: Shaped<TraceFile[]>

@@ -27,10 +27,9 @@ import {
   fmtUsd,
   heatOf,
   hitRate,
-  isScriptPath,
+  isExecutablePath,
   joinPath,
   mcpSplit,
-  openArgv,
   parseTranscript,
   pathsOf,
   pct,
@@ -38,24 +37,25 @@ import {
   revealArgv,
   spark,
   touchFile,
+  trimMiddle,
 } from './lib'
 
-const PANE = 'session-trace'
+const PANE = 'cc-trace'
 
 // Bump a tag when that value's fields change: old stored values are then
 // read as the initial value instead of a stale shape.
-const tasksA = atom({ plugin: 'session-trace', key: 'tasks' } as const, [], { shape: 'tasks-1' })
-const statsA = atom({ plugin: 'session-trace', key: 'stats' } as const, EMPTY_STATS, { shape: 'stats-1' })
-const filesA = atom({ plugin: 'session-trace', key: 'files' } as const, [], { shape: 'files-1' })
-const skillsA = atom({ plugin: 'session-trace', key: 'skills' } as const, [], { shape: 'skills-1' })
-const mcpA = atom({ plugin: 'session-trace', key: 'mcp' } as const, [], { shape: 'mcp-1' })
-const cacheA = atom({ plugin: 'session-trace', key: 'cache' } as const, EMPTY_CACHE, { shape: 'cache-1' })
-const usageA = atom({ plugin: 'session-trace', key: 'usage' } as const, undefined as unknown as TraceUsage, {
+const tasksA = atom({ plugin: 'cc-trace', key: 'tasks' } as const, [], { shape: 'tasks-1' })
+const statsA = atom({ plugin: 'cc-trace', key: 'stats' } as const, EMPTY_STATS, { shape: 'stats-1' })
+const filesA = atom({ plugin: 'cc-trace', key: 'files' } as const, [], { shape: 'files-2' })
+const skillsA = atom({ plugin: 'cc-trace', key: 'skills' } as const, [], { shape: 'skills-1' })
+const mcpA = atom({ plugin: 'cc-trace', key: 'mcp' } as const, [], { shape: 'mcp-1' })
+const cacheA = atom({ plugin: 'cc-trace', key: 'cache' } as const, EMPTY_CACHE, { shape: 'cache-1' })
+const usageA = atom({ plugin: 'cc-trace', key: 'usage' } as const, undefined as unknown as TraceUsage, {
   shape: 'usage-1',
 })
-const expandedA = atom({ plugin: 'session-trace', key: 'expanded' } as const, '', { shape: 'expanded-1' })
-const nowA = atom({ plugin: 'session-trace', key: 'now' } as const, 0, { shape: 'now-1' })
-const noticeA = atom({ plugin: 'session-trace', key: 'notice' } as const, '', { shape: 'notice-1' })
+const expandedA = atom({ plugin: 'cc-trace', key: 'expanded' } as const, '', { shape: 'expanded-1' })
+const nowA = atom({ plugin: 'cc-trace', key: 'now' } as const, 0, { shape: 'now-1' })
+const noticeA = atom({ plugin: 'cc-trace', key: 'notice' } as const, '', { shape: 'notice-1' })
 
 // Module state: lost on reload, which re-reads the transcript anyway.
 let loadAt = Number.POSITIVE_INFINITY
@@ -75,11 +75,11 @@ async function resolveFiles($: EngineInterface, rec: TaskRecord): Promise<FileOp
       const st = await $.fs.stat(abs, { resolve: true })
       if (st.kind !== 'file') continue
       const real = st.realPath ?? abs
-      out.push({ path: real, op, isScript: op === 'exec' || isScriptPath(real) })
+      out.push({ path: real, op, isScript: op === 'exec' || isExecutablePath(real) })
     } catch {
       // A shell word that names no file: not something it touched.
       if (op === 'read' || op === 'write' || op === 'edit') {
-        out.push({ path: abs, op, isScript: isScriptPath(abs) })
+        out.push({ path: abs, op, isScript: isExecutablePath(abs) })
       }
     }
   }
@@ -231,11 +231,6 @@ async function reveal($: EngineInterface, path: string) {
     ok = await run($, ['gio', 'open', dirName(path)])
   }
   $.ui.toast(ok ? `Opened folder of ${baseName(path)}` : `Could not open ${dirName(path)}`)
-}
-
-async function openFile($: EngineInterface, path: string) {
-  const ok = await run($, openArgv(platform, await osPath($, path)))
-  $.ui.toast(ok ? `Opened ${baseName(path)}` : `Could not open ${path}`)
 }
 
 async function copy($: EngineInterface, text: string, surface: Parameters<EngineInterface['ui']['copy']>[0]['surface'], what: string) {
@@ -535,15 +530,10 @@ export const register: Register = on => {
                 ].join('  ·  '),
               )}
               <Code source={t.full} language={t.lang} />
-              <Box flexDirection="row" gap={1}>
-                <Button
-                  key={`copy-${t.id}`}
-                  label="Copy command"
-                  variant="primary"
-                  onPress={pe => copy($, t.full, pe.surface, 'command')}
-                />
-                <Button key={`close-${t.id}`} label="Collapse" onPress={() => update($, expandedA, () => '')} />
-              </Box>
+              {/* Desktop, VS Code and mobile draw their own copy control on a Code block. */}
+              {surface === 'terminal' ? (
+                <Button key={`copy-${t.id}`} label="Copy" onPress={pe => copy($, t.full, pe.surface, 'command')} />
+              ) : null}
             </Box>
           ) : null}
         </Box>
@@ -575,12 +565,7 @@ export const register: Register = on => {
             {dirName(f.path)}
           </Text>
         </Box>
-        <Box flexDirection="row" gap={1} flexShrink={0}>
-          {f.isScript ? (
-            <Button key={`reveal-${f.path}`} label="Show in folder" variant="primary" onPress={() => reveal($, f.path)} />
-          ) : null}
-          <Button key={`cp-${f.path}`} label="Copy path" onPress={pe => copy($, f.path, pe.surface, 'path')} />
-        </Box>
+        <Button key={`reveal-${f.path}`} plain label="📂" onPress={() => reveal($, f.path)} />
       </Box>
     ))
     const filesCard = card(
@@ -650,21 +635,17 @@ export const register: Register = on => {
       C.slate,
       usage?.transcriptBytes ? fmtBytes(usage.transcriptBytes) : '',
       tp ? (
-        <Box flexDirection="column">
-          <Text wrap="truncate-start">{tp}</Text>
-          <Box flexDirection="row" gap={1} flexWrap="wrap">
-            <Button key="sf-reveal" label="Show in folder" variant="primary" onPress={() => reveal($, tp)} />
-            <Button key="sf-open" label="Open" onPress={() => openFile($, tp)} />
-            <Button key="sf-copy" label="Copy path" onPress={pe => copy($, tp, pe.surface, 'session file path')} />
+        <Box flexDirection="row" justifyContent="space-between" gap={1}>
+          <Box flexShrink={1}>
+            <Text wrap="truncate-middle">{trimMiddle(tp, inner - 4)}</Text>
           </Box>
-          {dim('JSONL, one row per message, tool result and event. Subagents in ./subagents/.')}
+          <Button key="sf-reveal" plain label="📂" onPress={() => reveal($, tp)} />
         </Box>
       ) : (
         dim('This session keeps no transcript on this machine.')
       ),
     )
 
-    void surface
     return (
       <Box flexDirection="column" paddingX={1}>
         {header}

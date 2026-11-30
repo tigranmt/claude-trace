@@ -1,11 +1,11 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { heatOf, parseTranscript, scriptsInCommand, EMPTY_CACHE, revealArgv } from './lib'
+import { heatOf, parseTranscript, scriptsInCommand, EMPTY_CACHE, revealArgv, trimMiddle } from './lib'
 
 const PANE = {
-  plugin: 'session-trace',
+  plugin: 'cc-trace',
   component: 'Pane',
-  requestId: 'session-trace',
+  requestId: 'cc-trace',
   props: {
     title: 'Claude Trace',
     isFocused: false,
@@ -87,6 +87,9 @@ test('shell commands name the scripts they run', async () => {
   expect(scriptsInCommand('git status; ls -la /tmp')).toEqual([])
   expect(revealArgv('windows', 'C:/x/y.ps1')).toEqual(['explorer.exe', '/select,C:\\x\\y.ps1'])
   expect(revealArgv('linux', '/a/b/c.sh')).toEqual(['xdg-open', '/a/b'])
+  const short = trimMiddle('/Users/me/.claude/projects/some-long-project-name/0cb7297f.jsonl', 30)
+  expect(short.length).toBe(30)
+  expect(short.endsWith('0cb7297f.jsonl')).toBe(true)
 })
 
 test('cache heat cools over its TTL', async () => {
@@ -127,7 +130,7 @@ test('the pane shows the backfilled session and a live call, on every surface', 
           rawMaxTokens: 200000,
           percentage: 24,
           model: 'claude-opus-5-5',
-        },
+        } as never,
       },
     },
   }))
@@ -135,7 +138,7 @@ test('the pane shows the backfilled session and a live call, on every surface', 
 
   await $.session.start({ cwd: '/proj', surface: 'desktop', isInteractive: true })
   await clock.advance(50)
-  await $.tool.call({ tool: 'mcp__linear__list_issues', team: 'core' })
+  await $.tool.call({ tool: 'mcp__linear__list_issues', team: 'core' } as never)
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
@@ -149,11 +152,15 @@ test('the pane shows the backfilled session and a live call, on every surface', 
     expect(await ui.find({ type: 'Text', text: 'review' })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: 'pdf' })).toBeTruthy()
     expect(await ui.find({ text: /s\.jsonl/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'sf-reveal' })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'sf-copy' })).toBeUndefined()
 
     await ui.press({ key: 'task-t1' })
     const code = await ui.find({ type: 'Code' })
     expect(code?.text).toBe('python3 ./scripts/build.py --fast')
-    expect(await ui.find({ type: 'Button', key: 'copy-t1' })).toBeTruthy()
+    expect(Boolean(await ui.find({ type: 'Button', key: 'copy-t1' }))).toBe(surface === 'terminal')
+    const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
+    expect(keys.filter(k => k.startsWith('cp-'))).toEqual([])
     await ui.press({ key: 'task-t1' })
     await ui.unmount()
   }

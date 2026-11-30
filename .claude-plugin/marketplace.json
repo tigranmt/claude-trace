@@ -1,5 +1,5 @@
 {
   "name": "claude-trace",
   "owner": { "name": "tigranmt" },
-  "plugins": [{ "name": "session-trace", "source": "./" }]
+  "plugins": [{ "name": "cc-trace", "source": "./" }]
 }

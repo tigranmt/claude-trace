@@ -103,6 +103,13 @@ export function spark(values: number[]): string {
 
 // ---------------------------------------------------------------- paths
 
+/** Shortens a path to `max` characters by cutting its middle, so the start and the file name stay. */
+export function trimMiddle(p: string, max: number): string {
+  if (max < 8 || p.length <= max) return p
+  const tail = Math.ceil((max - 1) * 0.6)
+  return `${p.slice(0, max - 1 - tail)}…${p.slice(p.length - tail)}`
+}
+
 export function isAbs(p: string): boolean {
   return /^(\/|~|[A-Za-z]:[\\/]|\\\\)/.test(p)
 }
@@ -131,6 +138,14 @@ const SCRIPT_EXT =
 
 export function isScriptPath(p: string): boolean {
   return SCRIPT_EXT.test(p)
+}
+
+// Files that run by themselves: shell scripts, Windows scripts, binaries.
+const EXEC_EXT = /\.(sh|bash|zsh|fish|ksh|csh|command|ps1|psm1|bat|cmd|vbs|exe|com|msi|app|appimage|bin|run|out)$/i
+
+/** A file worth opening the folder of: one that runs by itself. Source files count only once run. */
+export function isExecutablePath(p: string): boolean {
+  return EXEC_EXT.test(p)
 }
 
 const INTERPRETERS =
