@@ -718,8 +718,8 @@ export const register: Register = on => {
                 ].join('  ·  '),
               )}
               <Code source={t.full} language={t.lang} />
-              {/* Desktop, VS Code and mobile draw their own copy control on a Code block. */}
-              {surface === 'terminal' ? (
+              {/* Only the desktop app draws a copy control on a Code block; elsewhere this button is the way to copy. */}
+              {surface !== 'desktop' ? (
                 <Button key={`copy-${t.id}`} label="Copy" onPress={pe => copy($, t.full, pe.surface, 'command')} />
               ) : null}
             </Box>

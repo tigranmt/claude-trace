@@ -143,7 +143,7 @@ test('the pane shows the backfilled session and a live call, on every surface', 
   await clock.advance(50)
   await $.tool.call({ tool: 'mcp__linear__list_issues', team: 'core' } as never)
 
-  for (const surface of ['terminal', 'desktop'] as const) {
+  for (const surface of ['terminal', 'desktop', 'vscode'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Text', text: '$0.432' })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /Messages/ })).toBeTruthy()
@@ -163,7 +163,7 @@ test('the pane shows the backfilled session and a live call, on every surface', 
     await ui.press({ key: 'task-t1' })
     const code = await ui.find({ type: 'Code' })
     expect(code?.text).toBe('python3 ./scripts/build.py --fast')
-    expect(Boolean(await ui.find({ type: 'Button', key: 'copy-t1' }))).toBe(surface === 'terminal')
+    expect(Boolean(await ui.find({ type: 'Button', key: 'copy-t1' }))).toBe(surface !== 'desktop')
     const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
     expect(keys.filter(k => k.startsWith('cp-'))).toEqual([])
     await ui.press({ key: 'task-t1' })
