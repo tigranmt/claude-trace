@@ -541,6 +541,83 @@ export function parseTranscript(text: string, before = Infinity): Parsed {
   return { tasks, usage, skills }
 }
 
+// ---------------------------------------------------------------- agents
+
+export type AgentTranscriptStats = {
+  startedAt: number
+  endedAt: number
+  tools: { name: string; count: number }[]
+  toolCalls: number
+  requests: number
+  tokens: number
+  model: string
+}
+
+/** Reads a subagent's JSONL transcript: its span, tool calls, requests and tokens. */
+export function parseAgentTranscript(text: string): AgentTranscriptStats {
+  let startedAt = 0
+  let endedAt = 0
+  let model = ''
+  const tools = new Map<string, number>()
+  const seen = new Set<string>()
+  let tokens = 0
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('{')) continue
+    let row: Row
+    try {
+      row = JSON.parse(line) as Row
+    } catch {
+      continue
+    }
+    const at = row.timestamp ? Date.parse(row.timestamp) : NaN
+    if (Number.isFinite(at)) {
+      if (!startedAt || at < startedAt) startedAt = at
+      if (at > endedAt) endedAt = at
+    }
+    if (row.type !== 'assistant' || !row.message) continue
+    const id = row.message.id
+    if (id && !seen.has(id)) {
+      seen.add(id)
+      const u = row.message.usage ?? {}
+      // The last request's whole input plus output: the agent's context size.
+      tokens =
+        Number(u.input_tokens ?? 0) +
+        Number(u.cache_read_input_tokens ?? 0) +
+        Number(u.cache_creation_input_tokens ?? 0) +
+        Number(u.output_tokens ?? 0)
+      if (row.message.model) model = row.message.model
+    }
+    const content = row.message.content
+    if (Array.isArray(content)) {
+      for (const b of content as Record<string, unknown>[]) {
+        if (b?.type === 'tool_use' && typeof b.name === 'string') tools.set(b.name, (tools.get(b.name) ?? 0) + 1)
+      }
+    }
+  }
+  const list = [...tools].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count)
+  return {
+    startedAt,
+    endedAt,
+    tools: list,
+    toolCalls: list.reduce((n, t) => n + t.count, 0),
+    requests: seen.size,
+    tokens,
+    model,
+  }
+}
+
+/** The folder a session keeps its subagents' files in. */
+export function subagentsDir(transcriptPath: string): string {
+  const sep = transcriptPath.includes('\\') && !transcriptPath.includes('/') ? '\\' : '/'
+  return `${transcriptPath.replace(/\.jsonl$/, '')}${sep}subagents`
+}
+
+/** A short model name: `claude-haiku-5-5` reads `haiku 5.5`. */
+export function shortModel(model: string): string {
+  const m = /claude-([a-z]+)-(\d+)-(\d+)/.exec(model)
+  return m ? `${m[1]} ${m[2]}.${m[3]}` : model
+}
+
 // ---------------------------------------------------------------- OS
 
 export type Platform = 'macos' | 'windows' | 'wsl' | 'linux' | 'unknown'

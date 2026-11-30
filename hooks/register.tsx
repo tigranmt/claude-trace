@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { TraceCategory, TraceUsage } from '../types'
+import type { TraceAgent, TraceCategory, TraceUsage } from '../types'
 import {
   C,
   EMPTY_CACHE,
@@ -41,6 +41,9 @@ import {
   toolLabel,
   touchFile,
   trimMiddle,
+  parseAgentTranscript,
+  shortModel,
+  subagentsDir,
 } from './lib'
 
 const PANE = 'cc-trace'
@@ -61,11 +64,17 @@ const usageA = atom({ plugin: 'cc-trace', key: 'usage' } as const, undefined as 
 const expandedA = atom({ plugin: 'cc-trace', key: 'expanded' } as const, '', { shape: 'expanded-1' })
 const nowA = atom({ plugin: 'cc-trace', key: 'now' } as const, 0, { shape: 'now-1' })
 const noticeA = atom({ plugin: 'cc-trace', key: 'notice' } as const, '', { shape: 'notice-1' })
+const agentsA = atom({ plugin: 'cc-trace', key: 'agents' } as const, [], { shape: 'agents-1' })
 
 // Module state: lost on reload, which re-reads the transcript anyway.
 let loadAt = Number.POSITIVE_INFINITY
 let platform: Platform = 'unknown'
 let transcriptPath = ''
+let sessionCwd = ''
+let configRoot = ''
+// Parsed subagent transcripts, by id, kept while the file's size is unchanged.
+const agentCache = new Map<string, { size: number; agent: TraceAgent }>()
+const MAX_AGENTS = 20
 const liveTasks: (TaskRecord & { files: FileOp[] })[] = []
 const liveUsage: { at: number; usage: UsageRow }[] = []
 const liveSkills: { name: string; at: number; source: string }[] = []
@@ -124,6 +133,7 @@ async function backfill($: EngineInterface) {
   try {
     const info = await $.session.info()
     transcriptPath = info.transcriptPath
+    configRoot = info.configRoot ?? ''
     platform = (info.platform ?? 'unknown') as Platform
     if (!transcriptPath) return
     const st = await $.fs.stat(transcriptPath)
@@ -207,6 +217,110 @@ async function refreshUsage($: EngineInterface) {
   }
 }
 
+// ---------------------------------------------------------------- agents
+
+async function findDefinition($: EngineInterface, type: string): Promise<string | undefined> {
+  if (!type || type.includes(':')) return undefined // built in, or a plugin's agent
+  const roots = [sessionCwd && joinPath(sessionCwd, '.claude'), configRoot].filter(Boolean)
+  for (const root of roots) {
+    const path = joinPath(root, `agents/${type}.md`)
+    try {
+      if ((await $.fs.stat(path)).kind === 'file') return path
+    } catch {
+      // not there
+    }
+  }
+  return undefined
+}
+
+/** Reads every subagent this session ran from its files on disk. */
+async function scanAgents($: EngineInterface) {
+  try {
+    if (!transcriptPath) return
+    const dir = subagentsDir(transcriptPath)
+    let entries: Awaited<ReturnType<typeof $.fs.list>>
+    try {
+      entries = await $.fs.list(dir)
+    } catch {
+      return // no subagent has run yet
+    }
+    const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/'
+    const agents: TraceAgent[] = []
+    for (const entry of entries) {
+      const m = /^agent-(.+)\.meta\.json$/.exec(entry.name)
+      if (!m?.[1]) continue
+      const id = m[1]
+      const transcript = `${dir}${sep}agent-${id}.jsonl`
+      let size = 0
+      try {
+        size = (await $.fs.stat(transcript)).size
+      } catch {
+        continue
+      }
+      let meta: Record<string, unknown> = {}
+      try {
+        meta = JSON.parse(await $.fs.read(`${dir}${sep}${entry.name}`)) as Record<string, unknown>
+      } catch {
+        meta = {}
+      }
+      const isFinished = meta.finished === true
+      const cached = agentCache.get(id)
+      if (cached && cached.size === size && cached.agent.isFinished === isFinished) {
+        agents.push(cached.agent)
+        continue
+      }
+      const offset = Math.max(0, size - 16 * 1024 * 1024)
+      const text = await $.fs.read(transcript, { as: 'text', offset, length: size - offset })
+      const stats = parseAgentTranscript(text)
+      const type = String(meta.agentType ?? 'agent')
+      const isBuiltIn = meta.isBuiltIn === true
+      const agent: TraceAgent = {
+        id,
+        type,
+        description: String(meta.description ?? ''),
+        model: stats.model || String(meta.model ?? ''),
+        isBuiltIn,
+        isFinished,
+        startedAt: stats.startedAt,
+        endedAt: stats.endedAt,
+        tools: stats.tools.slice(0, 8),
+        toolCalls: stats.toolCalls,
+        requests: stats.requests,
+        tokens: stats.tokens,
+        transcript,
+        definition: isBuiltIn ? undefined : await findDefinition($, type),
+      }
+      agentCache.set(id, { size, agent })
+      agents.push(agent)
+    }
+    agents.sort((a, b) => b.startedAt - a.startedAt)
+    await update($, agentsA, () => agents.slice(0, MAX_AGENTS))
+  } catch {
+    // The list stays as last read.
+  }
+}
+
+// ---------------------------------------------------------------- refresh
+
+let isRefreshing = false
+
+/** The ⟳ button: rebuilds every value from the session's files and the engine's figures. */
+async function refreshAll($: EngineInterface) {
+  if (isRefreshing) return
+  isRefreshing = true
+  try {
+    await update($, noticeA, () => '')
+    await backfill($)
+    await refreshUsage($)
+    await scanAgents($)
+    const t = await $.clock.now()
+    await update($, nowA, () => t)
+    $.ui.toast('Claude Trace refreshed')
+  } finally {
+    isRefreshing = false
+  }
+}
+
 // ---------------------------------------------------------------- OS actions
 
 async function run($: EngineInterface, argv: string[]): Promise<boolean> {
@@ -272,6 +386,7 @@ async function copy($: EngineInterface, text: string, surface: Parameters<Engine
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     loadAt = await $.clock.now()
+    sessionCwd = e.cwd ?? ''
     liveTasks.length = 0
     liveUsage.length = 0
     liveSkills.length = 0
@@ -281,13 +396,16 @@ export const register: Register = on => {
     })
     void $.ui.open({ id: PANE, title: 'Claude Trace' })
     $.clock.after(10, () => {
-      void backfill($).then(() => refreshUsage($))
+      void backfill($)
+        .then(() => refreshUsage($))
+        .then(() => scanAgents($))
     })
     $.clock.every(5_000, () => {
       void $.clock.now().then(t => update($, nowA, () => t))
     })
     $.clock.every(20_000, () => {
       void refreshUsage($)
+      void scanAgents($)
     })
     return next(e)
   })
@@ -365,6 +483,18 @@ export const register: Register = on => {
     return r
   })
 
+  // A subagent starting or stopping: read the agents again at once.
+  on('classic.SubagentStart', async ($, e, next) => {
+    const r = await next(e)
+    void scanAgents($)
+    return r
+  })
+  on('classic.SubagentStop', async ($, e, next) => {
+    const r = await next(e)
+    void scanAgents($)
+    return r
+  })
+
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
     void refreshUsage($)
@@ -379,7 +509,7 @@ export const register: Register = on => {
     const cols = Math.max(32, e.props.bodyColumns ?? e.viewport?.columns ?? 60)
     const inner = cols - 4
 
-    const [tasks, stats, files, skills, mcp, cache, usage, expanded, tick, notice] = await Promise.all([
+    const [tasks, stats, files, skills, mcp, cache, usage, expanded, tick, notice, agents] = await Promise.all([
       read($, tasksA),
       read($, statsA),
       read($, filesA),
@@ -390,6 +520,7 @@ export const register: Register = on => {
       read($, expandedA),
       read($, nowA),
       read($, noticeA),
+      read($, agentsA),
     ])
     const now = Math.max(tick ?? 0, usage?.updatedAt ?? 0, await $.clock.now())
 
@@ -416,15 +547,19 @@ export const register: Register = on => {
           <Text bold color={C.accent}>
             ◆ CLAUDE TRACE
           </Text>
-          <Text color={stats?.running ? C.green : C.slate}>
-            {stats?.running ? `● ${stats.running} running` : '○ idle'}
-          </Text>
+          <Box flexDirection="row" gap={1} flexShrink={0}>
+            <Text color={stats?.running ? C.green : C.slate}>
+              {stats?.running ? `● ${stats.running} running` : '○ idle'}
+            </Text>
+            <Button key="refresh" plain label="⟳" onPress={() => refreshAll($)} />
+          </Box>
         </Box>
         <Text dimColor wrap="truncate-end">
           {[cache?.model || usage?.model, elapsed ? `session ${fmtMs(elapsed)}` : '', `${cache?.requests ?? 0} requests`]
             .filter(Boolean)
             .join('  ·  ')}
         </Text>
+        {usage?.updatedAt ? dim(`updated ${fmtAgo(now - usage.updatedAt)}  ·  ⟳ re-reads everything`) : null}
         {notice ? <Text color={C.rose}>{notice}</Text> : null}
       </Box>
     )
@@ -682,6 +817,55 @@ export const register: Register = on => {
 
     // ------------------------------------------------ session file
     const tp = usage?.transcriptPath || transcriptPath
+    // ------------------------------------------------ agents
+    const agentList = agents ?? []
+    const running = agentList.filter(a => !a.isFinished).length
+    const agentRows = agentList.map(a => {
+      const took = a.isFinished ? fmtMs(Math.max(0, a.endedAt - a.startedAt)) : `running ${fmtMs(Math.max(0, now - a.startedAt))}`
+      const facts = [shortModel(a.model), took, `${a.toolCalls} tool call${a.toolCalls === 1 ? '' : 's'}`, `${fmtTok(a.tokens)} context`]
+        .filter(Boolean)
+        .join(' · ')
+      const toolLine = a.tools.map(t => (t.count > 1 ? `${toolLabel(t.name)}×${t.count}` : toolLabel(t.name))).join(', ')
+      return (
+        <Box flexDirection="row" justifyContent="space-between" gap={1}>
+          <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+            <Text wrap="truncate-end">
+              {a.isFinished ? <Text color={C.teal}>◆ </Text> : <Text color={C.green}>● </Text>}
+              <Text bold>{a.type}</Text>
+              <Text dimColor>{`  ${trimMiddle(a.description, Math.max(8, fileRoom - 4 - a.type.length))}`}</Text>
+            </Text>
+            <Text dimColor wrap="truncate-end">
+              {facts}
+            </Text>
+            {toolLine ? (
+              <Text dimColor wrap="truncate-end">
+                {trimMiddle(toolLine, fileRoom)}
+              </Text>
+            ) : null}
+          </Box>
+          <Box flexDirection="row" gap={1} flexShrink={0}>
+            {a.definition ? (
+              <Button key={`agent-def-${a.id}`} plain label="📄" onPress={() => reveal($, a.definition ?? '')} />
+            ) : null}
+            <Button key={`agent-${a.id}`} plain label="📂" onPress={() => reveal($, a.transcript)} />
+          </Box>
+        </Box>
+      )
+    })
+    const agentsCard = card(
+      '🤖 AGENTS',
+      C.teal,
+      agentList.length ? `${agentList.length} run${running ? ` · ${running} running` : ''}` : '',
+      agentRows.length ? (
+        <Box flexDirection="column">
+          {agentRows}
+          {dim('📂 its transcript  ·  📄 its definition (custom agents)')}
+        </Box>
+      ) : (
+        dim('No subagents run yet.')
+      ),
+    )
+
     const sessionCard = card(
       '🗎  SESSION FILE',
       C.slate,
@@ -708,6 +892,7 @@ export const register: Register = on => {
         {filesCard}
         {skillsCard}
         {mcpCard}
+        {agentsCard}
         {sessionCard}
       </Box>
     )

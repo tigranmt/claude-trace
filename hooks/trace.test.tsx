@@ -214,3 +214,80 @@ test('the folder button opens the complete path, never the shortened one', async
   expect(ran.at(-1)).toEqual(['open', longDir.slice(0, longDir.lastIndexOf('/'))])
   await ui.unmount()
 })
+
+test('subagents are read from the session folder, each with its files', async ($, on) => {
+  const clock = mock.clock(on)
+  await clock.set(T0 + 60_000)
+  const tp = '/home/me/.claude/projects/p/s.jsonl'
+  const dir = '/home/me/.claude/projects/p/s/subagents'
+  const row = (ms: number, extra: Record<string, unknown>) => JSON.stringify({ timestamp: iso(ms), ...extra })
+  const sub = (model: string, tools: string[], endMs: number) =>
+    [
+      row(1000, { type: 'user', message: { role: 'user', content: 'go' } }),
+      row(2000, {
+        type: 'assistant',
+        message: { id: 'a1', model, usage: usage(100, 900), content: tools.map((name, i) => ({ type: 'tool_use', id: `u${i}`, name, input: {} })) },
+      }),
+      row(endMs, { type: 'assistant', message: { id: 'a2', model, usage: usage(1000, 0), content: [{ type: 'text', text: 'done' }] } }),
+    ].join('\n')
+  const files: Record<string, string> = {
+    [`${dir}/agent-aaa.meta.json`]: JSON.stringify({ agentType: 'Explore', isBuiltIn: true, description: 'Find the config', finished: true }),
+    [`${dir}/agent-aaa.jsonl`]: sub('claude-haiku-5-5', ['Bash', 'Grep', 'Bash'], 7600),
+    [`${dir}/agent-bbb.meta.json`]: JSON.stringify({ agentType: 'reviewer', isBuiltIn: false, description: 'Review the diff', finished: false }),
+    [`${dir}/agent-bbb.jsonl`]: sub('claude-opus-5-5', ['Read'], 3000),
+    '/proj/.claude/agents/reviewer.md': '---\nname: reviewer\n---',
+  }
+  const ran: string[][] = []
+  on('command.register', () => ({ value: { command: 'trace' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.info', () => ({ value: { transcriptPath: tp, platform: 'macos', configRoot: '/home/me/.claude' } }))
+  on('session.usage', () => ({ value: { startedAt: T0, rateLimits: [], context: { window: 1 } } }))
+  on('fs.list', () => ({
+    value: Object.keys(files)
+      .filter(f => f.startsWith(dir))
+      .map(f => ({ name: f.slice(dir.length + 1), kind: 'file', size: 1, mtimeMs: 0, isLink: false })),
+  }))
+  on('fs.read', (_, e) => ({ value: files[String((e as { path?: string }).path)] ?? '' }))
+  on('fs.stat', (_, e) => {
+    const path = String((e as { path?: string }).path ?? '')
+    if (path === tp) return { value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false } }
+    const body = files[path]
+    if (body === undefined) throw new Error('ENOENT')
+    return { value: { kind: 'file', size: body.length, mtimeMs: 0, isLink: false, realPath: path } }
+  })
+  on('process.run', (_, e) => {
+    ran.push([...e.argv])
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+
+  await $.session.start({ cwd: '/proj', surface: 'desktop', isInteractive: true })
+  await clock.advance(50)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: /2 run · 1 running/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: 'Explore' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /haiku 5\.5 · 6\.6s · 3 tool calls/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Bash×2, Grep/ })).toBeTruthy()
+    // A built-in agent has no definition file; a custom one does.
+    expect(await ui.find({ type: 'Button', key: 'agent-def-aaa' })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', key: 'agent-def-bbb' })).toBeTruthy()
+
+    // ⟳ re-reads the session folder: a new agent shows up.
+    files[`${dir}/agent-ccc.meta.json`] = JSON.stringify({ agentType: 'Plan', isBuiltIn: true, description: 'Plan it', finished: true })
+    files[`${dir}/agent-ccc.jsonl`] = sub('claude-opus-5-5', [], 4000)
+    await ui.press({ key: 'refresh' })
+    expect(await ui.find({ type: 'Text', text: 'Plan' })).toBeTruthy()
+    delete files[`${dir}/agent-ccc.meta.json`]
+    delete files[`${dir}/agent-ccc.jsonl`]
+    await ui.press({ key: 'refresh' })
+
+    await ui.press({ key: 'agent-aaa' })
+    expect(ran.at(-1)).toEqual(['open', '-R', `${dir}/agent-aaa.jsonl`])
+    await ui.press({ key: 'agent-def-bbb' })
+    expect(ran.at(-1)).toEqual(['open', '-R', '/proj/.claude/agents/reviewer.md'])
+    await ui.unmount()
+  }
+})

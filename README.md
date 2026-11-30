@@ -5,7 +5,8 @@ A Claude Code mod that sits in the middle of the current session and shows, live
 - **Context composition**: every category in the context window (system prompt, tools, memory, skills, messages…), its tokens, its share of what is used and of the whole window, as a stacked bar.
 - **Prompt cache**: session-wide and last-request hit %, a sparkline of recent requests, and a heat gauge (HOT → WARM → COOLING → COLD) counting down the cache TTL (5 min or 1 h, detected).
 - **Top 10 slowest tasks** (tool calls). Click a row to expand it and see the complete command or input, copyable in full (the code block's own copy control; a *Copy* button in the terminal).
-- **Files touched**: the last 15 files read, edited, written or run. Each has a small 📂 button that opens the OS file manager with the file selected; files that were run, and executables or shell scripts, are marked `▶`.
+- **Files touched**: the last 15 files read, edited, written or run. Each has a small 📂 button that opens the OS file manager with the file selected; files that were run, and executables or shell scripts, are marked `▶`. Long names and folders are shortened on screen only: the button always opens the complete path, and for a file that has since been moved or deleted it opens the nearest folder that still exists.
+- **Agents**: every subagent the session ran, newest first: its type and task, model, how long it ran (or that it is still running), tool calls (by tool) and context size. A 📂 button opens its complete transcript (`<session>/subagents/agent-<id>.jsonl`); a custom agent also gets a 📄 button for its definition file (`.claude/agents/<name>.md`). Built-in agents such as Explore have no definition file.
 - **Skills** used, **MCP servers** invoked (calls, errors, average time, tools), and the **session cost** (an estimate, with $/hour).
 - **Session file**: the full path of the session's JSONL transcript (shortened in the middle when it is wider than the pane, so the file name stays visible), with a 📂 button that opens its folder with the file selected.
 
@@ -15,7 +16,7 @@ Works on macOS (`open -R`), Linux (`xdg-open`, falling back to `gio open`), Wind
 
 ## Use
 
-The pane opens when a session starts. Reopen it with `/trace`.
+The pane opens when a session starts. Reopen it with `/trace`. It updates by itself; if it ever looks stale, the ⟳ button at the top re-reads everything from the session's files, and the line under the title says when it last updated.
 
 ## Name
 
@@ -52,7 +53,7 @@ claude plugin validate .
 claude plugin test .
 ```
 
-The tests cover transcript parsing, script detection, cache heat, path trimming and the pane drawn in the terminal and the desktop app.
+The tests cover transcript parsing, script detection, cache heat, path trimming, the pane drawn in the terminal and the desktop app, folder buttons opening complete paths (and the fallback for moved files), subagents read from disk with their transcript and definition buttons, and the ⟳ refresh.
 
 ## Notes
 

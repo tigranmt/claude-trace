@@ -81,6 +81,28 @@ export type TraceUsage = {
   platform: string
 }
 
+/** One subagent run, read from `<session>/subagents/agent-<id>.{meta.json,jsonl}`. */
+export type TraceAgent = {
+  id: string
+  type: string
+  description: string
+  model: string
+  isBuiltIn: boolean
+  isFinished: boolean
+  startedAt: number
+  endedAt: number
+  /** Tool calls the agent made, by tool, most used first. */
+  tools: { name: string; count: number }[]
+  toolCalls: number
+  requests: number
+  /** Its context size: the last request's input (all kinds) + output tokens. */
+  tokens: number
+  /** Its complete transcript. */
+  transcript: string
+  /** Its definition file (`.claude/agents/<type>.md`), when it is a custom agent. */
+  definition?: string
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'cc-trace': {
@@ -94,6 +116,7 @@ declare module 'claude-code' {
       expanded: Shaped<string>
       now: Shaped<number>
       notice: Shaped<string>
+      agents: Shaped<TraceAgent[]>
     }
   }
 }
