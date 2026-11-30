@@ -36,11 +36,15 @@ import {
   pushTop,
   revealArgv,
   spark,
+  fit,
+  toolLabel,
   touchFile,
   trimMiddle,
 } from './lib'
 
 const PANE = 'cc-trace'
+// Columns the arrow and the rank ("▸ #10") get, plus a gap.
+const RANK_W = 7
 
 // Bump a tag when that value's fields change: old stored values are then
 // read as the initial value instead of a stale shape.
@@ -447,12 +451,12 @@ export const register: Register = on => {
                 <Text color={s.color}>■ </Text>
                 {s.name}
               </Text>
-              <Text>
-                <Text>{fmtTok(s.tokens).padStart(6)}</Text>
-                <Text bold color={s.color}>
+              <Text mono>
+                <Text mono>{fmtTok(s.tokens).padStart(6)}</Text>
+                <Text mono bold color={s.color}>
                   {`${pct(s.tokens, usedTotal).toFixed(1)}%`.padStart(7)}
                 </Text>
-                <Text dimColor>{`${pct(s.tokens, max).toFixed(1)}% win`.padStart(11)}</Text>
+                <Text mono dimColor>{`${pct(s.tokens, max).toFixed(1)}% win`.padStart(11)}</Text>
               </Text>
             </Box>
           ))}
@@ -507,18 +511,32 @@ export const register: Register = on => {
     )
 
     // ------------------------------------------------ slowest tasks
+    // Columns: arrow · rank · │ · duration · tool · summary. Every column but the
+    // summary is monospaced and padded, so the rows line up on every surface.
+    const toolW = Math.min(18, Math.max(4, ...(tasks ?? []).map(t => toolLabel(t.tool).length)))
+    const summaryW = Math.max(10, inner - (2 + 3 + 3 + 6 + 2 + toolW + 2) - 2)
     const taskRows = (tasks ?? []).map((t, i) => {
       const isOpen = expanded === t.id
+      const toggle = () => update($, expandedA, cur => (cur === t.id ? '' : t.id))
       return (
         <Box flexDirection="column">
-          <Button key={`task-${t.id}`} plain onPress={() => update($, expandedA, cur => (cur === t.id ? '' : t.id))}>
-            <Text dimColor>{`${isOpen ? '▾' : '▸'} ${String(i + 1).padStart(2)} `}</Text>
-            <Text bold color={durColor(t.durationMs)}>
-              {fmtMs(t.durationMs).padStart(7)}
+          <Box flexDirection="row">
+          {/* A slot of fixed width: #9 and #10 end in the same place, whatever the font. */}
+          <Box width={RANK_W} flexShrink={0}>
+            <Button key={`rank-${t.id}`} plain onPress={toggle}>
+              <Text mono dimColor>{`${isOpen ? '▾' : '▸'} `}</Text>
+              <Text mono bold color={C.accent}>{`#${i + 1}`}</Text>
+            </Button>
+          </Box>
+          <Button key={`task-${t.id}`} plain onPress={toggle}>
+            <Text mono dimColor>{'│ '}</Text>
+            <Text mono bold color={durColor(t.durationMs)}>
+              {fmtMs(t.durationMs).padStart(6)}
             </Text>
-            <Text color={t.isError ? C.rose : C.blue}>{` ${t.tool}`}</Text>
-            <Text dimColor>{` ${t.summary.slice(0, Math.max(10, inner - 24 - t.tool.length))}`}</Text>
+            <Text mono color={t.isError ? C.rose : C.blue}>{`  ${fit(toolLabel(t.tool), toolW)}`}</Text>
+            <Text dimColor>{`  ${t.summary.length > summaryW ? `${t.summary.slice(0, summaryW - 1)}…` : t.summary}`}</Text>
           </Button>
+          </Box>
           {isOpen ? (
             <Box flexDirection="column" borderStyle="single" borderColor={C.slate} paddingX={1} marginY={0}>
               {dim(

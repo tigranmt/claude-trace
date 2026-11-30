@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { heatOf, parseTranscript, scriptsInCommand, EMPTY_CACHE, revealArgv, trimMiddle } from './lib'
+import { fit, heatOf, parseTranscript, scriptsInCommand, EMPTY_CACHE, revealArgv, toolLabel, trimMiddle } from './lib'
 
 const PANE = {
   plugin: 'cc-trace',
@@ -90,6 +90,9 @@ test('shell commands name the scripts they run', async () => {
   const short = trimMiddle('/Users/me/.claude/projects/some-long-project-name/0cb7297f.jsonl', 30)
   expect(short.length).toBe(30)
   expect(short.endsWith('0cb7297f.jsonl')).toBe(true)
+  expect(fit('Bash', 6)).toBe('Bash  ')
+  expect(fit('github·search_issues', 8)).toBe('github·…')
+  expect(toolLabel('mcp__github__search_issues')).toBe('github·search_issues')
 })
 
 test('cache heat cools over its TTL', async () => {
@@ -155,6 +158,8 @@ test('the pane shows the backfilled session and a live call, on every surface', 
     expect(await ui.find({ type: 'Button', key: 'sf-reveal' })).toBeTruthy()
     expect(await ui.find({ type: 'Button', key: 'sf-copy' })).toBeUndefined()
 
+    expect((await ui.find({ type: 'Button', key: 'rank-t1' }))?.text).toMatch(/#1$/)
+    expect((await ui.find({ type: 'Button', key: 'task-t1' }))?.text).toMatch(/^│\s+12s\s+Bash/)
     await ui.press({ key: 'task-t1' })
     const code = await ui.find({ type: 'Code' })
     expect(code?.text).toBe('python3 ./scripts/build.py --fast')

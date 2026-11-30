@@ -110,6 +110,18 @@ export function trimMiddle(p: string, max: number): string {
   return `${p.slice(0, max - 1 - tail)}…${p.slice(p.length - tail)}`
 }
 
+/** Pads or cuts `s` to exactly `w` characters, for monospaced columns. */
+export function fit(s: string, w: number): string {
+  if (w <= 0) return ''
+  return s.length > w ? `${s.slice(0, w - 1)}…` : s.padEnd(w)
+}
+
+/** A short label for a tool: `mcp__github__search_issues` reads `github·search_issues`. */
+export function toolLabel(tool: string): string {
+  const m = mcpSplit(tool)
+  return m ? (m.name ? `${m.server}·${m.name}` : m.server) : tool
+}
+
 export function isAbs(p: string): boolean {
   return /^(\/|~|[A-Za-z]:[\\/]|\\\\)/.test(p)
 }
