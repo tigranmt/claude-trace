@@ -1,0 +1,682 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren } from 'claude-code'
+
+import type { TraceCategory, TraceUsage } from '../types'
+import {
+  C,
+  EMPTY_CACHE,
+  EMPTY_STATS,
+  SERIES,
+  type FileOp,
+  type Platform,
+  type TaskRecord,
+  type UsageRow,
+  addStats,
+  addUsage,
+  argsOf,
+  baseName,
+  bumpMcp,
+  bumpSkill,
+  describeTask,
+  dirName,
+  durColor,
+  fmtAgo,
+  fmtBytes,
+  fmtMs,
+  fmtTok,
+  fmtUsd,
+  heatOf,
+  hitRate,
+  isScriptPath,
+  joinPath,
+  mcpSplit,
+  openArgv,
+  parseTranscript,
+  pathsOf,
+  pct,
+  pushTop,
+  revealArgv,
+  spark,
+  touchFile,
+} from './lib'
+
+const PANE = 'session-trace'
+
+// Bump a tag when that value's fields change: old stored values are then
+// read as the initial value instead of a stale shape.
+const tasksA = atom({ plugin: 'session-trace', key: 'tasks' } as const, [], { shape: 'tasks-1' })
+const statsA = atom({ plugin: 'session-trace', key: 'stats' } as const, EMPTY_STATS, { shape: 'stats-1' })
+const filesA = atom({ plugin: 'session-trace', key: 'files' } as const, [], { shape: 'files-1' })
+const skillsA = atom({ plugin: 'session-trace', key: 'skills' } as const, [], { shape: 'skills-1' })
+const mcpA = atom({ plugin: 'session-trace', key: 'mcp' } as const, [], { shape: 'mcp-1' })
+const cacheA = atom({ plugin: 'session-trace', key: 'cache' } as const, EMPTY_CACHE, { shape: 'cache-1' })
+const usageA = atom({ plugin: 'session-trace', key: 'usage' } as const, undefined as unknown as TraceUsage, {
+  shape: 'usage-1',
+})
+const expandedA = atom({ plugin: 'session-trace', key: 'expanded' } as const, '', { shape: 'expanded-1' })
+const nowA = atom({ plugin: 'session-trace', key: 'now' } as const, 0, { shape: 'now-1' })
+const noticeA = atom({ plugin: 'session-trace', key: 'notice' } as const, '', { shape: 'notice-1' })
+
+// Module state: lost on reload, which re-reads the transcript anyway.
+let loadAt = Number.POSITIVE_INFINITY
+let platform: Platform = 'unknown'
+let transcriptPath = ''
+const liveTasks: (TaskRecord & { files: FileOp[] })[] = []
+const liveUsage: { at: number; usage: UsageRow }[] = []
+const liveSkills: { name: string; at: number; source: string }[] = []
+
+// ---------------------------------------------------------------- recording
+
+async function resolveFiles($: EngineInterface, rec: TaskRecord): Promise<FileOp[]> {
+  const out: FileOp[] = []
+  for (const { path, op } of pathsOf(rec.tool, rec.args)) {
+    const abs = joinPath(rec.cwd, path)
+    try {
+      const st = await $.fs.stat(abs, { resolve: true })
+      if (st.kind !== 'file') continue
+      const real = st.realPath ?? abs
+      out.push({ path: real, op, isScript: op === 'exec' || isScriptPath(real) })
+    } catch {
+      // A shell word that names no file: not something it touched.
+      if (op === 'read' || op === 'write' || op === 'edit') {
+        out.push({ path: abs, op, isScript: isScriptPath(abs) })
+      }
+    }
+  }
+  return out
+}
+
+async function applyTask($: EngineInterface, rec: TaskRecord, files: FileOp[]) {
+  const d = describeTask(rec.tool, rec.args)
+  await update($, tasksA, list =>
+    pushTop(list ?? [], {
+      id: rec.id,
+      tool: rec.tool,
+      summary: d.summary,
+      full: d.full,
+      lang: d.lang,
+      startedAt: rec.startedAt,
+      durationMs: rec.durationMs,
+      isError: rec.isError,
+      agentId: rec.agentId,
+    }),
+  )
+  await update($, statsA, s => addStats(s ?? EMPTY_STATS, rec))
+  if (files.length) {
+    await update($, filesA, list =>
+      files.reduce((acc, f) => touchFile(acc, f, rec.startedAt + rec.durationMs), list ?? []),
+    )
+  }
+  if (mcpSplit(rec.tool)) {
+    await update($, mcpA, list =>
+      bumpMcp(list ?? [], rec.tool, rec.durationMs, rec.isError, rec.startedAt),
+    )
+  }
+}
+
+/** Rebuilds every value from the transcript, then replays what this load saw live. */
+async function backfill($: EngineInterface) {
+  try {
+    const info = await $.session.info()
+    transcriptPath = info.transcriptPath
+    platform = (info.platform ?? 'unknown') as Platform
+    if (!transcriptPath) return
+    const st = await $.fs.stat(transcriptPath)
+    const LIMIT = 48 * 1024 * 1024
+    const offset = Math.max(0, st.size - LIMIT)
+    let text = await $.fs.read(transcriptPath, { as: 'text', offset, length: st.size - offset })
+    if (offset > 0) text = text.slice(text.indexOf('\n') + 1)
+    const parsed = parseTranscript(text, loadAt)
+
+    // Resolve files only for the most recent tasks that could touch any.
+    const touching = parsed.tasks.filter(t => pathsOf(t.tool, t.args).length > 0).slice(-60)
+    const filesById = new Map<string, FileOp[]>()
+    for (const t of touching) filesById.set(t.id, await resolveFiles($, t))
+
+    let tasks = [] as ReturnType<typeof pushTop>
+    let stats = { ...EMPTY_STATS }
+    let files = [] as ReturnType<typeof touchFile>
+    let mcp = [] as ReturnType<typeof bumpMcp>
+    let skills = [] as ReturnType<typeof bumpSkill>
+    let cache = EMPTY_CACHE
+    const all = [
+      ...parsed.tasks.map(t => ({ ...t, files: filesById.get(t.id) ?? [] })),
+      ...liveTasks,
+    ]
+    for (const t of all) {
+      const d = describeTask(t.tool, t.args)
+      tasks = pushTop(tasks, { ...d, id: t.id, tool: t.tool, startedAt: t.startedAt, durationMs: t.durationMs, isError: t.isError, agentId: t.agentId })
+      stats = addStats(stats, t)
+      for (const f of t.files) files = touchFile(files, f, t.startedAt + t.durationMs)
+      if (mcpSplit(t.tool)) mcp = bumpMcp(mcp, t.tool, t.durationMs, t.isError, t.startedAt)
+    }
+    for (const s of [...parsed.skills, ...liveSkills].sort((a, b) => a.at - b.at)) {
+      skills = bumpSkill(skills, s.name, s.at, s.source)
+    }
+    for (const u of [...parsed.usage, ...liveUsage]) cache = addUsage(cache, u.usage, u.at)
+
+    const running = (await read($, statsA))?.running ?? 0
+    await update($, tasksA, () => tasks)
+    await update($, statsA, () => ({ ...stats, running }))
+    await update($, filesA, () => files)
+    await update($, mcpA, () => mcp)
+    await update($, skillsA, () => skills)
+    await update($, cacheA, () => cache)
+  } catch (err) {
+    await update($, noticeA, () => `Could not read the transcript: ${String(err)}`)
+  }
+}
+
+async function refreshUsage($: EngineInterface) {
+  try {
+    const u = await $.session.usage({ breakdown: 'summary' })
+    const b = u.context.breakdown
+    const categories: TraceCategory[] = (b?.categories ?? [])
+      .filter(c => c.kind === 'used' || c.kind === 'free' || c.kind === 'buffer')
+      .map(c => ({ name: c.name, tokens: c.tokens, kind: c.kind }))
+    let bytes = 0
+    if (transcriptPath) {
+      try {
+        bytes = (await $.fs.stat(transcriptPath)).size
+      } catch {
+        bytes = 0
+      }
+    }
+    const value: TraceUsage = {
+      updatedAt: await $.clock.now(),
+      startedAt: u.startedAt,
+      categories,
+      totalTokens: b?.totalTokens ?? u.context.tokens ?? 0,
+      maxTokens: b?.rawMaxTokens ?? u.context.window,
+      percent: b?.percentage ?? u.context.percent ?? 0,
+      model: b?.model ?? '',
+      costUsd: u.cost?.usd,
+      hasUnknownPrice: u.cost?.hasUnknownPrice === true,
+      transcriptPath,
+      transcriptBytes: bytes,
+      platform,
+    }
+    await update($, usageA, () => value)
+  } catch {
+    // The figures stay as last read.
+  }
+}
+
+// ---------------------------------------------------------------- OS actions
+
+async function run($: EngineInterface, argv: string[]): Promise<boolean> {
+  try {
+    const r = await $.process.run(argv, { timeoutMs: 10_000 })
+    // explorer.exe exits 1 even when it opened the window.
+    return r.exitCode === 0 || argv[0] === 'explorer.exe'
+  } catch {
+    return false
+  }
+}
+
+async function osPath($: EngineInterface, path: string): Promise<string> {
+  if (platform !== 'wsl') return path
+  try {
+    const r = await $.process.run(['wslpath', '-w', path])
+    return r.stdout.trim() || path
+  } catch {
+    return path
+  }
+}
+
+async function reveal($: EngineInterface, path: string) {
+  const p = await osPath($, path)
+  let ok = await run($, revealArgv(platform, p))
+  if (!ok && (platform === 'linux' || platform === 'unknown')) {
+    ok = await run($, ['gio', 'open', dirName(path)])
+  }
+  $.ui.toast(ok ? `Opened folder of ${baseName(path)}` : `Could not open ${dirName(path)}`)
+}
+
+async function openFile($: EngineInterface, path: string) {
+  const ok = await run($, openArgv(platform, await osPath($, path)))
+  $.ui.toast(ok ? `Opened ${baseName(path)}` : `Could not open ${path}`)
+}
+
+async function copy($: EngineInterface, text: string, surface: Parameters<EngineInterface['ui']['copy']>[0]['surface'], what: string) {
+  const r = await $.ui.copy({ text, surface })
+  $.ui.toast(r.isCopied ? `Copied ${what}` : `Copy failed (${'reason' in r ? String(r.reason) : 'unknown'})`)
+}
+
+// ---------------------------------------------------------------- register
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    loadAt = await $.clock.now()
+    liveTasks.length = 0
+    liveUsage.length = 0
+    liveSkills.length = 0
+    await $.command.register({
+      name: 'trace',
+      description: 'Open the Claude Trace pane (live session tracer)',
+    })
+    void $.ui.open({ id: PANE, title: 'Claude Trace' })
+    $.clock.after(10, () => {
+      void backfill($).then(() => refreshUsage($))
+    })
+    $.clock.every(5_000, () => {
+      void $.clock.now().then(t => update($, nowA, () => t))
+    })
+    $.clock.every(20_000, () => {
+      void refreshUsage($)
+    })
+    return next(e)
+  })
+
+  on('command.run', { command: 'trace' }, async $ => {
+    await $.ui.open({ id: PANE, title: 'Claude Trace' })
+    void refreshUsage($)
+    return { text: 'Claude Trace pane opened.' }
+  })
+
+  // The middleman: every tool call passes through here and is timed.
+  on('tool.call', async ($, e, next) => {
+    const startedAt = await $.clock.now()
+    await update($, statsA, s => ({ ...(s ?? EMPTY_STATS), running: (s?.running ?? 0) + 1 }))
+    let result: Awaited<ReturnType<typeof next>> | undefined
+    try {
+      result = await next(e)
+      return result
+    } finally {
+      try {
+        const end = await $.clock.now()
+        const raw = e as unknown as Record<string, unknown>
+        const rec: TaskRecord = {
+          id: e.tool_use_id,
+          tool: String(e.tool),
+          args: argsOf(raw),
+          startedAt,
+          durationMs: end - startedAt,
+          isError: !result || result.isError === true || typeof result.deny === 'string',
+          agentId: e.agentId,
+          cwd: '',
+        }
+        await update($, statsA, s => ({ ...(s ?? EMPTY_STATS), running: Math.max(0, (s?.running ?? 1) - 1) }))
+        const files = await resolveFiles($, rec)
+        liveTasks.push({ ...rec, files })
+        await applyTask($, rec, files)
+        if (rec.tool === 'Skill' && typeof rec.args.skill === 'string') {
+          const s = { name: rec.args.skill, at: startedAt, source: 'tool' }
+          liveSkills.push(s)
+          await update($, skillsA, list => bumpSkill(list ?? [], s.name, s.at, s.source))
+        }
+      } catch {
+        // Tracing never gets in the way of a tool call.
+      }
+    }
+  }).catch(($, e, next) => next(e))
+
+  // Skills invoked any way (slash command, Skill tool, another skill).
+  on('skill.prompt', async ($, e, next) => {
+    const r = await next(e)
+    try {
+      const at = await $.clock.now()
+      const s = { name: e.skill, at, source: String(e.source ?? '') }
+      liveSkills.push(s)
+      await update($, skillsA, list => bumpSkill(list ?? [], s.name, s.at, s.source))
+    } catch {
+      // ignore
+    }
+    return r
+  })
+
+  // Every model request: prompt-cache reads and writes.
+  on('turn.step', async function* ($, e, next) {
+    const r = yield* next(e)
+    try {
+      if (r?.usage) {
+        const at = await $.clock.now()
+        const u = r.usage as UsageRow
+        liveUsage.push({ at, usage: u })
+        await update($, cacheA, c => addUsage(c ?? EMPTY_CACHE, u, at))
+      }
+    } catch {
+      // ignore
+    }
+    return r
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const r = await next(e)
+    void refreshUsage($)
+    return r
+  })
+
+  // ---------------------------------------------------------------- the pane
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text, Button, Code, Progress } = $.ui.resolve(e)
+    const surface = e.surface
+    const cols = Math.max(32, e.props.bodyColumns ?? e.viewport?.columns ?? 60)
+    const inner = cols - 4
+
+    const [tasks, stats, files, skills, mcp, cache, usage, expanded, tick, notice] = await Promise.all([
+      read($, tasksA),
+      read($, statsA),
+      read($, filesA),
+      read($, skillsA),
+      read($, mcpA),
+      read($, cacheA),
+      read($, usageA),
+      read($, expandedA),
+      read($, nowA),
+      read($, noticeA),
+    ])
+    const now = Math.max(tick ?? 0, usage?.updatedAt ?? 0, await $.clock.now())
+
+    const card = (title: string, color: string, right: string, body: RenderChildren) => (
+      <Box flexDirection="column" borderStyle="round" borderColor={color} paddingX={1} marginBottom={1}>
+        <Box flexDirection="row" justifyContent="space-between">
+          <Text bold color={color}>
+            {title}
+          </Text>
+          <Text dimColor>{right}</Text>
+        </Box>
+        {body}
+      </Box>
+    )
+    const dim = (t: string) => <Text dimColor>{t}</Text>
+
+    // ------------------------------------------------ header + cost
+    const elapsed = usage?.startedAt ? now - usage.startedAt : 0
+    const cost = usage?.costUsd
+    const perHour = cost !== undefined && elapsed > 60_000 ? (cost / elapsed) * 3_600_000 : undefined
+    const header = (
+      <Box flexDirection="column" marginBottom={1}>
+        <Box flexDirection="row" justifyContent="space-between">
+          <Text bold color={C.accent}>
+            ◆ CLAUDE TRACE
+          </Text>
+          <Text color={stats?.running ? C.green : C.slate}>
+            {stats?.running ? `● ${stats.running} running` : '○ idle'}
+          </Text>
+        </Box>
+        <Text dimColor wrap="truncate-end">
+          {[cache?.model || usage?.model, elapsed ? `session ${fmtMs(elapsed)}` : '', `${cache?.requests ?? 0} requests`]
+            .filter(Boolean)
+            .join('  ·  ')}
+        </Text>
+        {notice ? <Text color={C.rose}>{notice}</Text> : null}
+      </Box>
+    )
+
+    const costCard = card(
+      '$  COST',
+      C.green,
+      'estimate, not the bill',
+      <Box flexDirection="column">
+        <Box flexDirection="row" gap={2}>
+          <Text bold color={C.green}>
+            {cost !== undefined ? fmtUsd(cost) : '—'}
+          </Text>
+          {perHour !== undefined ? <Text color={C.teal}>{fmtUsd(perHour)}/h</Text> : null}
+          {usage?.hasUnknownPrice ? <Text color={C.amber}>⚠ unpriced model</Text> : null}
+        </Box>
+        {dim(
+          `in ${fmtTok(cache?.input ?? 0)}  ·  cache read ${fmtTok(cache?.read ?? 0)}  ·  cache write ${fmtTok(
+            cache?.write ?? 0,
+          )}  ·  out ${fmtTok(cache?.output ?? 0)}`,
+        )}
+      </Box>,
+    )
+
+    // ------------------------------------------------ context composition
+    const cats = usage?.categories ?? []
+    const used = cats.filter(c => c.kind === 'used' && c.tokens > 0).sort((a, b) => b.tokens - a.tokens)
+    const usedTotal = used.reduce((n, c) => n + c.tokens, 0)
+    const max = usage?.maxTokens || 1
+    const barW = Math.max(10, inner - 2)
+    const segs = used.map((c, i) => ({ ...c, color: SERIES[i % SERIES.length], cells: Math.round((c.tokens / max) * barW) }))
+    const usedCells = segs.reduce((n, s) => n + s.cells, 0)
+    const free = Math.max(0, barW - usedCells)
+    const contextCard = card(
+      '▤  CONTEXT',
+      C.cyan,
+      usage ? `${fmtTok(usage.totalTokens)} / ${fmtTok(max)}  ·  ${Math.round(usage.percent)}%` : 'measuring…',
+      usage ? (
+        <Box flexDirection="column">
+          <Text>
+            {segs.map(s => (
+              <Text color={s.color}>{'█'.repeat(s.cells)}</Text>
+            ))}
+            <Text dimColor>{'░'.repeat(free)}</Text>
+          </Text>
+          {segs.map(s => (
+            <Box flexDirection="row" justifyContent="space-between">
+              <Text wrap="truncate-end">
+                <Text color={s.color}>■ </Text>
+                {s.name}
+              </Text>
+              <Text>
+                <Text>{fmtTok(s.tokens).padStart(6)}</Text>
+                <Text bold color={s.color}>
+                  {`${pct(s.tokens, usedTotal).toFixed(1)}%`.padStart(7)}
+                </Text>
+                <Text dimColor>{`${pct(s.tokens, max).toFixed(1)}% win`.padStart(11)}</Text>
+              </Text>
+            </Box>
+          ))}
+          {dim('share of context used  ·  share of the whole window')}
+        </Box>
+      ) : (
+        dim('Waiting for the first breakdown…')
+      ),
+    )
+
+    // ------------------------------------------------ cache
+    const c = cache ?? EMPTY_CACHE
+    const heat = heatOf(c, now)
+    const lifeHit = hitRate(c.input, c.read, c.write)
+    const lastHit = hitRate(c.lastInput, c.lastRead, c.lastWrite)
+    const heatIcon = heat.label === 'HOT' ? '🔥' : heat.label === 'WARM' ? '☀' : heat.label === 'COOLING' ? '❄' : '🧊'
+    const cacheCard = card(
+      '⚡ PROMPT CACHE',
+      heat.color,
+      `TTL ${c.isLongTtl ? '1h' : '5m'}`,
+      c.requests ? (
+        <Box flexDirection="column">
+          <Box flexDirection="row" gap={3}>
+            <Text>
+              <Text bold color={lifeHit >= 80 ? C.green : lifeHit >= 50 ? C.amber : C.rose}>
+                {lifeHit.toFixed(1)}%
+              </Text>
+              <Text dimColor> session hit</Text>
+            </Text>
+            <Text>
+              <Text bold color={lastHit >= 80 ? C.green : lastHit >= 50 ? C.amber : C.rose}>
+                {lastHit.toFixed(1)}%
+              </Text>
+              <Text dimColor> last request</Text>
+            </Text>
+          </Box>
+          <Text>
+            <Text color={C.teal}>{spark(c.history)}</Text>
+            <Text dimColor>{`  hit % of last ${c.history.length} requests`}</Text>
+          </Text>
+          <Progress
+            label={`${heatIcon} ${heat.label}`}
+            value={heat.frac}
+            valueText={heat.leftMs > 0 ? `expires in ${fmtMs(heat.leftMs)}` : 'expired: next request rewrites it'}
+            color={heat.color}
+          />
+          {dim(`last request ${fmtAgo(now - c.lastAt)}`)}
+        </Box>
+      ) : (
+        dim('No model request seen yet.')
+      ),
+    )
+
+    // ------------------------------------------------ slowest tasks
+    const taskRows = (tasks ?? []).map((t, i) => {
+      const isOpen = expanded === t.id
+      return (
+        <Box flexDirection="column">
+          <Button key={`task-${t.id}`} plain onPress={() => update($, expandedA, cur => (cur === t.id ? '' : t.id))}>
+            <Text dimColor>{`${isOpen ? '▾' : '▸'} ${String(i + 1).padStart(2)} `}</Text>
+            <Text bold color={durColor(t.durationMs)}>
+              {fmtMs(t.durationMs).padStart(7)}
+            </Text>
+            <Text color={t.isError ? C.rose : C.blue}>{` ${t.tool}`}</Text>
+            <Text dimColor>{` ${t.summary.slice(0, Math.max(10, inner - 24 - t.tool.length))}`}</Text>
+          </Button>
+          {isOpen ? (
+            <Box flexDirection="column" borderStyle="single" borderColor={C.slate} paddingX={1} marginY={0}>
+              {dim(
+                [
+                  new Date(t.startedAt).toLocaleTimeString(),
+                  t.agentId ? `subagent ${t.agentId}` : 'main',
+                  t.isError ? 'failed' : 'ok',
+                  `${t.full.length} chars`,
+                ].join('  ·  '),
+              )}
+              <Code source={t.full} language={t.lang} />
+              <Box flexDirection="row" gap={1}>
+                <Button
+                  key={`copy-${t.id}`}
+                  label="Copy command"
+                  variant="primary"
+                  onPress={pe => copy($, t.full, pe.surface, 'command')}
+                />
+                <Button key={`close-${t.id}`} label="Collapse" onPress={() => update($, expandedA, () => '')} />
+              </Box>
+            </Box>
+          ) : null}
+        </Box>
+      )
+    })
+    const tasksCard = card(
+      '⏱  SLOWEST TASKS',
+      C.orange,
+      stats?.count
+        ? `${stats.count} done · ${fmtMs(stats.totalMs)} total${stats.errors ? ` · ${stats.errors} failed` : ''}`
+        : '',
+      taskRows.length ? <Box flexDirection="column">{taskRows}</Box> : dim('No tool calls yet.'),
+    )
+
+    // ------------------------------------------------ files
+    const opColor: Record<string, string> = { read: C.cyan, edit: C.amber, write: C.green, exec: C.rose, shell: C.pink }
+    const fileRows = (files ?? []).map(f => (
+      <Box flexDirection="row" justifyContent="space-between" gap={1}>
+        <Box flexDirection="column" flexShrink={1}>
+          <Text wrap="truncate-end">
+            {f.isScript ? <Text color={C.rose}>▶ </Text> : <Text dimColor>• </Text>}
+            <Text bold>{baseName(f.path)}</Text>
+            {f.ops.map(o => (
+              <Text color={opColor[o] ?? C.slate}>{` ${o}`}</Text>
+            ))}
+            {f.count > 1 ? <Text dimColor>{` ×${f.count}`}</Text> : null}
+          </Text>
+          <Text dimColor wrap="truncate-start">
+            {dirName(f.path)}
+          </Text>
+        </Box>
+        <Box flexDirection="row" gap={1} flexShrink={0}>
+          {f.isScript ? (
+            <Button key={`reveal-${f.path}`} label="Show in folder" variant="primary" onPress={() => reveal($, f.path)} />
+          ) : null}
+          <Button key={`cp-${f.path}`} label="Copy path" onPress={pe => copy($, f.path, pe.surface, 'path')} />
+        </Box>
+      </Box>
+    ))
+    const filesCard = card(
+      '📄 FILES TOUCHED',
+      C.amber,
+      `last ${fileRows.length}`,
+      fileRows.length ? <Box flexDirection="column">{fileRows}</Box> : dim('No files yet.'),
+    )
+
+    // ------------------------------------------------ skills + MCP
+    const skillsCard = card(
+      '✦  SKILLS',
+      C.pink,
+      `${(skills ?? []).length} used`,
+      (skills ?? []).length ? (
+        <Box flexDirection="column">
+          {(skills ?? []).map(s => (
+            <Box flexDirection="row" justifyContent="space-between">
+              <Text wrap="truncate-end">
+                <Text color={C.pink}>✦ </Text>
+                <Text bold>{s.name}</Text>
+                {s.count > 1 ? <Text dimColor>{` ×${s.count}`}</Text> : null}
+              </Text>
+              <Text dimColor>{`${s.source ? `${s.source} · ` : ''}${fmtAgo(now - s.lastAt)}`}</Text>
+            </Box>
+          ))}
+        </Box>
+      ) : (
+        dim('No skills used yet.')
+      ),
+    )
+
+    const mcpCard = card(
+      '⛓  MCP SERVERS',
+      C.indigo,
+      `${(mcp ?? []).length} invoked`,
+      (mcp ?? []).length ? (
+        <Box flexDirection="column">
+          {(mcp ?? []).map((m, i) => (
+            <Box flexDirection="column">
+              <Box flexDirection="row" justifyContent="space-between">
+                <Text wrap="truncate-end">
+                  <Text color={SERIES[(i + 5) % SERIES.length]}>● </Text>
+                  <Text bold>{m.server}</Text>
+                </Text>
+                <Text>
+                  <Text>{`${m.calls} call${m.calls === 1 ? '' : 's'}`}</Text>
+                  {m.errors ? <Text color={C.rose}>{` · ${m.errors} err`}</Text> : null}
+                  <Text dimColor>{` · avg ${fmtMs(m.totalMs / m.calls)}`}</Text>
+                </Text>
+              </Box>
+              <Text dimColor wrap="truncate-end">
+                {`   ${m.tools.join(', ')}`}
+              </Text>
+            </Box>
+          ))}
+        </Box>
+      ) : (
+        dim('No MCP tools called yet.')
+      ),
+    )
+
+    // ------------------------------------------------ session file
+    const tp = usage?.transcriptPath || transcriptPath
+    const sessionCard = card(
+      '🗎  SESSION FILE',
+      C.slate,
+      usage?.transcriptBytes ? fmtBytes(usage.transcriptBytes) : '',
+      tp ? (
+        <Box flexDirection="column">
+          <Text wrap="truncate-start">{tp}</Text>
+          <Box flexDirection="row" gap={1} flexWrap="wrap">
+            <Button key="sf-reveal" label="Show in folder" variant="primary" onPress={() => reveal($, tp)} />
+            <Button key="sf-open" label="Open" onPress={() => openFile($, tp)} />
+            <Button key="sf-copy" label="Copy path" onPress={pe => copy($, tp, pe.surface, 'session file path')} />
+          </Box>
+          {dim('JSONL, one row per message, tool result and event. Subagents in ./subagents/.')}
+        </Box>
+      ) : (
+        dim('This session keeps no transcript on this machine.')
+      ),
+    )
+
+    void surface
+    return (
+      <Box flexDirection="column" paddingX={1}>
+        {header}
+        {costCard}
+        {contextCard}
+        {cacheCard}
+        {tasksCard}
+        {filesCard}
+        {skillsCard}
+        {mcpCard}
+        {sessionCard}
+      </Box>
+    )
+  })
+}

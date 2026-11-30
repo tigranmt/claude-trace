@@ -1,0 +1,546 @@
+// Pure helpers for claude-trace: no `$`, so they are easy to test.
+import type {
+  TraceCache,
+  TraceFile,
+  TraceMcp,
+  TraceSkill,
+  TraceTask,
+  TraceTaskStats,
+} from '../types'
+
+export const TOP_TASKS = 10
+export const MAX_FILES = 15
+export const MAX_FULL = 20000
+export const HISTORY = 32
+
+// ---------------------------------------------------------------- palette
+
+export const C = {
+  accent: '#A78BFA', // violet
+  cyan: '#22D3EE',
+  teal: '#2DD4BF',
+  amber: '#FBBF24',
+  orange: '#FB923C',
+  rose: '#FB7185',
+  pink: '#F472B6',
+  green: '#34D399',
+  lime: '#A3E635',
+  blue: '#60A5FA',
+  indigo: '#818CF8',
+  slate: '#94A3B8',
+  hot: '#F43F5E',
+  warm: '#F59E0B',
+  cool: '#38BDF8',
+  cold: '#6366F1',
+}
+
+export const SERIES = [
+  C.accent,
+  C.cyan,
+  C.amber,
+  C.pink,
+  C.green,
+  C.blue,
+  C.orange,
+  C.lime,
+  C.rose,
+  C.teal,
+  C.indigo,
+]
+
+// ---------------------------------------------------------------- format
+
+export function fmtMs(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`
+  const m = Math.floor(ms / 60_000)
+  const s = Math.round((ms % 60_000) / 1000)
+  if (m < 60) return `${m}m${s ? ` ${s}s` : ''}`
+  return `${Math.floor(m / 60)}h ${m % 60}m`
+}
+
+export function fmtTok(n: number): string {
+  if (n < 1000) return `${n}`
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`
+  return `${(n / 1_000_000).toFixed(2)}M`
+}
+
+export function fmtUsd(n: number): string {
+  if (n < 0.01) return `$${n.toFixed(4)}`
+  if (n < 10) return `$${n.toFixed(3)}`
+  return `$${n.toFixed(2)}`
+}
+
+export function fmtBytes(n: number): string {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
+
+export function fmtAgo(ms: number): string {
+  if (ms < 0) ms = 0
+  if (ms < 5000) return 'just now'
+  return `${fmtMs(ms).replace(/ \d+s$/, '')} ago`
+}
+
+export function pct(part: number, whole: number): number {
+  return whole > 0 ? (part / whole) * 100 : 0
+}
+
+export function durColor(ms: number): string {
+  if (ms >= 60_000) return C.hot
+  if (ms >= 15_000) return C.orange
+  if (ms >= 3_000) return C.amber
+  return C.green
+}
+
+const SPARK = '▁▂▃▄▅▆▇█'
+export function spark(values: number[]): string {
+  return values
+    .map(v => SPARK.charAt(Math.max(0, Math.min(7, Math.round((v / 100) * 7)))))
+    .join('')
+}
+
+// ---------------------------------------------------------------- paths
+
+export function isAbs(p: string): boolean {
+  return /^(\/|~|[A-Za-z]:[\\/]|\\\\)/.test(p)
+}
+
+export function joinPath(cwd: string, p: string): string {
+  if (!cwd || isAbs(p)) return p
+  const sep = cwd.includes('\\') && !cwd.includes('/') ? '\\' : '/'
+  const rel = p.replace(/^\.[\\/]/, '')
+  return cwd.replace(/[\\/]+$/, '') + sep + rel
+}
+
+export function dirName(p: string): string {
+  const i = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'))
+  if (i <= 0) return i === 0 ? p.slice(0, 1) : '.'
+  if (/^[A-Za-z]:$/.test(p.slice(0, i))) return p.slice(0, i + 1)
+  return p.slice(0, i)
+}
+
+export function baseName(p: string): string {
+  const i = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'))
+  return i < 0 ? p : p.slice(i + 1)
+}
+
+const SCRIPT_EXT =
+  /\.(sh|bash|zsh|fish|ksh|csh|command|py|pyw|rb|pl|pm|php|js|mjs|cjs|ts|mts|cts|tsx|jsx|lua|r|ps1|psm1|psd1|bat|cmd|vbs|exe|com|msi|swift|go|jar|kts|groovy|scala|jl|ex|exs|awk|sed|tcl|app|bin|run|out|appimage)$/i
+
+export function isScriptPath(p: string): boolean {
+  return SCRIPT_EXT.test(p)
+}
+
+const INTERPRETERS =
+  /^(python[\d.]*|py|node|deno|bun|tsx|ts-node|bash|sh|zsh|fish|ksh|ruby|perl|php|lua|Rscript|pwsh|powershell(\.exe)?|cmd(\.exe)?|source|\.|exec|sudo|env|uv|uvx|npx|osascript|java|go|swift|cscript|wscript)$/i
+
+/** Scripts / executables a shell command runs (`exec`) or names (`shell`). */
+export function scriptsInCommand(cmd: string): { path: string; op: string }[] {
+  const found = new Map<string, string>()
+  // Split into simple commands, then words; strip quotes.
+  for (const part of cmd.split(/\n|&&|\|\||[;|&()]/)) {
+    const words = part
+      .trim()
+      .match(/"[^"]*"|'[^']*'|\S+/g)
+      ?.map(w => w.replace(/^["']|["']$/g, ''))
+    if (!words) continue
+    // `expect` says the next plain word is what runs: the command word, or
+    // the script an interpreter (python, node, sudo, env, ...) was handed.
+    let expect = true
+    let first = true
+    for (const w of words) {
+      if (first && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) continue // VAR=x cmd
+      first = false
+      if (w.startsWith('-')) continue
+      const plain = w.length > 1 && !w.includes('://') && !/[*?{}$`<>]/.test(w)
+      const pathLike = /[\\/]/.test(w)
+      if (expect) {
+        if (plain && (pathLike || isScriptPath(w))) found.set(w, 'exec')
+        expect = INTERPRETERS.test(baseName(w))
+        continue
+      }
+      if (plain && isScriptPath(w) && !found.has(w)) found.set(w, 'shell')
+    }
+  }
+  return [...found].map(([path, op]) => ({ path, op }))
+}
+
+// ---------------------------------------------------------------- tasks
+
+const RESERVED = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta', 'consent'])
+
+export function argsOf(input: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(input)) if (!RESERVED.has(k)) out[k] = v
+  return out
+}
+
+function str(v: unknown): string {
+  return typeof v === 'string' ? v : ''
+}
+
+function cap(s: string, n = MAX_FULL): string {
+  return s.length > n ? `${s.slice(0, n)}\n… [${s.length - n} more characters]` : s
+}
+
+function oneLine(s: string, n = 140): string {
+  const l = s.replace(/\s+/g, ' ').trim()
+  return l.length > n ? `${l.slice(0, n - 1)}…` : l
+}
+
+export function describeTask(
+  tool: string,
+  args: Record<string, unknown>,
+): { summary: string; full: string; lang: string } {
+  const json = () => cap(JSON.stringify(args, null, 2) ?? '')
+  switch (tool) {
+    case 'Bash':
+    case 'PowerShell': {
+      const command = str(args.command)
+      const description = str(args.description)
+      return {
+        summary: oneLine(description || command),
+        full: cap(command),
+        lang: tool === 'Bash' ? 'bash' : 'powershell',
+      }
+    }
+    case 'Read':
+    case 'Write':
+    case 'Edit':
+    case 'MultiEdit':
+    case 'NotebookEdit': {
+      const p = str(args.file_path) || str(args.notebook_path)
+      return { summary: oneLine(p), full: json(), lang: 'json' }
+    }
+    case 'Grep':
+    case 'Glob':
+      return {
+        summary: oneLine(`${str(args.pattern)} ${str(args.path)}`),
+        full: json(),
+        lang: 'json',
+      }
+    case 'Agent':
+    case 'Task':
+      return {
+        summary: oneLine(`${str(args.subagent_type) || 'agent'}: ${str(args.description)}`),
+        full: cap(str(args.prompt) || JSON.stringify(args, null, 2)),
+        lang: 'markdown',
+      }
+    case 'Skill':
+      return { summary: oneLine(`/${str(args.skill)} ${str(args.args)}`), full: json(), lang: 'json' }
+    case 'WebFetch':
+    case 'WebSearch':
+      return { summary: oneLine(str(args.url) || str(args.query)), full: json(), lang: 'json' }
+    default: {
+      const first = Object.values(args).find(v => typeof v === 'string') as string | undefined
+      return { summary: oneLine(first ?? JSON.stringify(args)), full: json(), lang: 'json' }
+    }
+  }
+}
+
+/** Keeps the N slowest, slowest first; a task with the same id replaces. */
+export function pushTop(list: readonly TraceTask[], t: TraceTask, n = TOP_TASKS): TraceTask[] {
+  const rest = list.filter(x => x.id !== t.id)
+  const last = rest[rest.length - 1]
+  if (rest.length >= n && last && last.durationMs >= t.durationMs) return [...rest]
+  return [...rest, t].sort((a, b) => b.durationMs - a.durationMs).slice(0, n)
+}
+
+export function addStats(s: TraceTaskStats, t: { durationMs: number; isError: boolean }): TraceTaskStats {
+  return {
+    ...s,
+    count: s.count + 1,
+    totalMs: s.totalMs + t.durationMs,
+    errors: s.errors + (t.isError ? 1 : 0),
+  }
+}
+
+// ---------------------------------------------------------------- files
+
+export type FileOp = { path: string; op: string; isScript: boolean }
+
+/** Raw (unresolved) paths a tool call touches. */
+export function pathsOf(tool: string, args: Record<string, unknown>): { path: string; op: string }[] {
+  switch (tool) {
+    case 'Read':
+      return str(args.file_path) ? [{ path: str(args.file_path), op: 'read' }] : []
+    case 'Write':
+      return str(args.file_path) ? [{ path: str(args.file_path), op: 'write' }] : []
+    case 'Edit':
+    case 'MultiEdit':
+      return str(args.file_path) ? [{ path: str(args.file_path), op: 'edit' }] : []
+    case 'NotebookEdit':
+      return str(args.notebook_path) ? [{ path: str(args.notebook_path), op: 'edit' }] : []
+    case 'Bash':
+    case 'PowerShell':
+      return scriptsInCommand(str(args.command))
+    default:
+      return []
+  }
+}
+
+export function touchFile(
+  files: readonly TraceFile[],
+  f: FileOp,
+  at: number,
+  max = MAX_FILES,
+): TraceFile[] {
+  const old = files.find(x => x.path === f.path)
+  const ops = [f.op, ...(old?.ops ?? []).filter(o => o !== f.op)]
+  const next: TraceFile = {
+    path: f.path,
+    ops,
+    lastAt: at,
+    count: (old?.count ?? 0) + 1,
+    isScript: f.isScript || (old?.isScript ?? false),
+  }
+  return [next, ...files.filter(x => x.path !== f.path)].slice(0, max)
+}
+
+// ---------------------------------------------------------------- skills, MCP
+
+export function bumpSkill(
+  skills: readonly TraceSkill[],
+  name: string,
+  at: number,
+  source: string,
+): TraceSkill[] {
+  const old = skills.find(s => s.name === name)
+  // The Skill tool and the skill's own prompt both report one use.
+  if (old && at - old.lastAt < 5000) {
+    return skills.map(s => (s === old ? { ...s, source: s.source || source } : s))
+  }
+  const next: TraceSkill = {
+    name,
+    count: (old?.count ?? 0) + 1,
+    lastAt: at,
+    source: source || old?.source || '',
+  }
+  return [next, ...skills.filter(s => s.name !== name)]
+}
+
+export function mcpSplit(tool: string): { server: string; name: string } | undefined {
+  if (!tool.startsWith('mcp__')) return undefined
+  const rest = tool.slice(5)
+  const i = rest.indexOf('__')
+  if (i < 0) return { server: rest, name: '' }
+  return { server: rest.slice(0, i), name: rest.slice(i + 2) }
+}
+
+export function bumpMcp(
+  list: readonly TraceMcp[],
+  tool: string,
+  durationMs: number,
+  isError: boolean,
+  at: number,
+): TraceMcp[] {
+  const m = mcpSplit(tool)
+  if (!m) return [...list]
+  const old = list.find(x => x.server === m.server)
+  const next: TraceMcp = {
+    server: m.server,
+    calls: (old?.calls ?? 0) + 1,
+    errors: (old?.errors ?? 0) + (isError ? 1 : 0),
+    totalMs: (old?.totalMs ?? 0) + durationMs,
+    lastAt: at,
+    tools: [m.name, ...(old?.tools ?? []).filter(t => t !== m.name)].slice(0, 12),
+  }
+  return [next, ...list.filter(x => x.server !== m.server)]
+}
+
+// ---------------------------------------------------------------- cache
+
+export type UsageRow = {
+  input_tokens: number
+  output_tokens: number
+  cache_read_input_tokens: number
+  cache_creation_input_tokens: number
+  ephemeral_1h_input_tokens?: number
+  model?: string
+}
+
+export const EMPTY_CACHE: TraceCache = {
+  requests: 0,
+  input: 0,
+  read: 0,
+  write: 0,
+  output: 0,
+  lastAt: 0,
+  lastInput: 0,
+  lastRead: 0,
+  lastWrite: 0,
+  isLongTtl: false,
+  history: [],
+  model: '',
+}
+
+export const EMPTY_STATS: TraceTaskStats = { count: 0, totalMs: 0, errors: 0, running: 0 }
+
+export function hitRate(input: number, read: number, write: number): number {
+  return pct(read, input + read + write)
+}
+
+export function addUsage(c: TraceCache, u: UsageRow, at: number): TraceCache {
+  const input = u.input_tokens ?? 0
+  const read = u.cache_read_input_tokens ?? 0
+  const write = u.cache_creation_input_tokens ?? 0
+  return {
+    requests: c.requests + 1,
+    input: c.input + input,
+    read: c.read + read,
+    write: c.write + write,
+    output: c.output + (u.output_tokens ?? 0),
+    lastAt: Math.max(c.lastAt, at),
+    lastInput: input,
+    lastRead: read,
+    lastWrite: write,
+    isLongTtl: c.isLongTtl || (u.ephemeral_1h_input_tokens ?? 0) > 0,
+    history: [...c.history, hitRate(input, read, write)].slice(-HISTORY),
+    model: u.model || c.model,
+  }
+}
+
+export type Heat = { label: string; color: string; frac: number; ttlMs: number; leftMs: number }
+
+export function heatOf(c: TraceCache, now: number): Heat {
+  const ttlMs = c.isLongTtl ? 3_600_000 : 300_000
+  if (!c.lastAt) return { label: 'NO DATA', color: C.slate, frac: 0, ttlMs, leftMs: 0 }
+  const leftMs = Math.max(0, c.lastAt + ttlMs - now)
+  const frac = leftMs / ttlMs
+  if (frac > 0.66) return { label: 'HOT', color: C.hot, frac, ttlMs, leftMs }
+  if (frac > 0.33) return { label: 'WARM', color: C.warm, frac, ttlMs, leftMs }
+  if (frac > 0) return { label: 'COOLING', color: C.cool, frac, ttlMs, leftMs }
+  return { label: 'COLD', color: C.cold, frac: 0, ttlMs, leftMs }
+}
+
+// ---------------------------------------------------------------- transcript
+
+export type TaskRecord = {
+  id: string
+  tool: string
+  args: Record<string, unknown>
+  startedAt: number
+  durationMs: number
+  isError: boolean
+  agentId?: string
+  cwd: string
+}
+
+export type UsageRecord = { at: number; usage: UsageRow }
+
+export type Parsed = {
+  tasks: TaskRecord[]
+  usage: UsageRecord[]
+  skills: { name: string; at: number; source: string }[]
+}
+
+type Row = {
+  type?: string
+  timestamp?: string
+  cwd?: string
+  message?: { id?: string; model?: string; content?: unknown; usage?: Record<string, unknown> }
+}
+
+/** Reads the session's JSONL transcript into task, usage and skill records. */
+export function parseTranscript(text: string, before = Infinity): Parsed {
+  const uses = new Map<string, { tool: string; args: Record<string, unknown>; at: number; cwd: string }>()
+  const tasks: TaskRecord[] = []
+  const usage: UsageRecord[] = []
+  const skills: Parsed['skills'] = []
+  const seenMsg = new Set<string>()
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('{')) continue
+    let row: Row
+    try {
+      row = JSON.parse(line) as Row
+    } catch {
+      continue
+    }
+    const at = row.timestamp ? Date.parse(row.timestamp) : NaN
+    if (!Number.isFinite(at) || at >= before) continue
+    const content = row.message?.content
+    if (row.type === 'assistant' && row.message) {
+      const id = row.message.id
+      const u = row.message.usage
+      if (id && u && !seenMsg.has(id)) {
+        seenMsg.add(id)
+        const cc = (u.cache_creation as Record<string, number> | undefined) ?? {}
+        usage.push({
+          at,
+          usage: {
+            input_tokens: Number(u.input_tokens ?? 0),
+            output_tokens: Number(u.output_tokens ?? 0),
+            cache_read_input_tokens: Number(u.cache_read_input_tokens ?? 0),
+            cache_creation_input_tokens: Number(u.cache_creation_input_tokens ?? 0),
+            ephemeral_1h_input_tokens: Number(cc.ephemeral_1h_input_tokens ?? 0),
+            model: row.message.model,
+          },
+        })
+      }
+      if (Array.isArray(content)) {
+        for (const b of content as Record<string, unknown>[]) {
+          if (b?.type === 'tool_use' && typeof b.id === 'string') {
+            const args = (b.input ?? {}) as Record<string, unknown>
+            uses.set(b.id, { tool: String(b.name), args, at, cwd: row.cwd ?? '' })
+          }
+        }
+      }
+    } else if (row.type === 'user' && Array.isArray(content)) {
+      for (const b of content as Record<string, unknown>[]) {
+        if (b?.type !== 'tool_result' || typeof b.tool_use_id !== 'string') continue
+        const use = uses.get(b.tool_use_id)
+        if (!use) continue
+        uses.delete(b.tool_use_id)
+        tasks.push({
+          id: b.tool_use_id,
+          tool: use.tool,
+          args: use.args,
+          startedAt: use.at,
+          durationMs: Math.max(0, at - use.at),
+          isError: b.is_error === true,
+          cwd: use.cwd,
+        })
+        if (use.tool === 'Skill' && typeof use.args.skill === 'string') {
+          skills.push({ name: use.args.skill, at: use.at, source: 'tool' })
+        }
+      }
+    } else if (row.type === 'user' && typeof content === 'string') {
+      const m = /<command-name>\/?([^<\s]+)<\/command-name>/.exec(content)
+      if (m?.[1]) skills.push({ name: m[1], at, source: 'slash' })
+    }
+  }
+  return { tasks, usage, skills }
+}
+
+// ---------------------------------------------------------------- OS
+
+export type Platform = 'macos' | 'windows' | 'wsl' | 'linux' | 'unknown'
+
+/** argv that shows `path` selected in the OS file manager. */
+export function revealArgv(platform: Platform, path: string): string[] {
+  switch (platform) {
+    case 'macos':
+      return ['open', '-R', path]
+    case 'windows':
+      return ['explorer.exe', `/select,${path.replace(/\//g, '\\')}`]
+    case 'wsl':
+      return ['explorer.exe', `/select,${path}`] // path already converted by wslpath
+    default:
+      return ['xdg-open', dirName(path)]
+  }
+}
+
+/** argv that opens `path` with its default application. */
+export function openArgv(platform: Platform, path: string): string[] {
+  switch (platform) {
+    case 'macos':
+      return ['open', path]
+    case 'windows':
+    case 'wsl':
+      return ['explorer.exe', platform === 'windows' ? path.replace(/\//g, '\\') : path]
+    default:
+      return ['xdg-open', path]
+  }
+}
