@@ -163,32 +163,141 @@ export function isExecutablePath(p: string): boolean {
 const INTERPRETERS =
   /^(python[\d.]*|py|node|deno|bun|tsx|ts-node|bash|sh|zsh|fish|ksh|ruby|perl|php|lua|Rscript|pwsh|powershell(\.exe)?|cmd(\.exe)?|source|\.|exec|sudo|env|uv|uvx|npx|osascript|java|go|swift|cscript|wscript)$/i
 
-/** Scripts / executables a shell command runs (`exec`) or names (`shell`). */
+// Commands that read the files they are given.
+const READERS = new Set([
+  'cat', 'head', 'tail', 'less', 'more', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'sed', 'awk', 'gawk',
+  'wc', 'nl', 'bat', 'diff', 'cmp', 'cut', 'sort', 'uniq', 'strings', 'file', 'od', 'xxd', 'hexdump',
+  'jq', 'yq', 'tac', 'column', 'fold', 'md5', 'md5sum', 'shasum', 'sha256sum', 'type', 'get-content', 'gc',
+  'select-string', 'sls',
+])
+// Readers whose first plain argument is a pattern or program, not a file.
+const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'sed', 'awk', 'gawk', 'jq', 'yq', 'select-string', 'sls'])
+// Commands that create or write the files they are given.
+const WRITERS = new Set(['touch', 'tee', 'new-item', 'set-content', 'out-file', 'add-content'])
+
+/**
+ * Splits a shell line into its simple commands at `;`, `|`, `&`, newlines and
+ * parentheses, never inside quotes, and not at the `&` of `2>&1` or `&>`.
+ */
+export function splitCommands(cmd: string): string[] {
+  const parts: string[] = []
+  let cur = ''
+  let quote = ''
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd.charAt(i)
+    if (quote) {
+      if (ch === quote) quote = ''
+      else if (ch === '\\' && quote === '"') cur += cmd.charAt(++i)
+      cur += ch
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      cur += ch
+      continue
+    }
+    const isRedirectAmp = ch === '&' && (cmd.charAt(i - 1) === '>' || cmd.charAt(i + 1) === '>')
+    if ('\n;|()'.includes(ch) || (ch === '&' && !isRedirectAmp)) {
+      parts.push(cur)
+      cur = ''
+      continue
+    }
+    cur += ch
+  }
+  parts.push(cur)
+  return parts.filter(p => p.trim())
+}
+
+/**
+ * Files a shell command touches: scripts and executables it runs (`exec`),
+ * files it reads (`read`: cat, grep, sed, head, ...), writes (`write`: `>`,
+ * `>>`, tee, touch) or edits in place (`edit`: sed -i), and other scripts it
+ * names (`shell`). A `cd` inside the command is followed, so a relative file
+ * comes back relative to the folder it was in. Candidates are words, not
+ * proven files: the caller keeps the ones that exist on disk.
+ */
 export function scriptsInCommand(cmd: string): { path: string; op: string }[] {
   const found = new Map<string, string>()
+  const rank: Record<string, number> = { shell: 0, read: 1, write: 2, edit: 3, exec: 4 }
+  const add = (path: string, op: string) => {
+    const old = found.get(path)
+    if (!old || (rank[op] ?? 0) > (rank[old] ?? 0)) found.set(path, op)
+  }
+  let dir = '' // folder a `cd` moved to, inside this command
+  const at = (w: string) => (dir && !isAbs(w) ? joinPath(dir, w) : w)
+  const usable = (w: string) => w.length > 0 && !w.includes('://') && !/[*?{}$`]/.test(w) && !w.startsWith('/dev/')
+
   // Split into simple commands, then words; strip quotes.
-  for (const part of cmd.split(/\n|&&|\|\||[;|&()]/)) {
+  for (const part of splitCommands(cmd)) {
     const words = part
       .trim()
       .match(/"[^"]*"|'[^']*'|\S+/g)
       ?.map(w => w.replace(/^["']|["']$/g, ''))
     if (!words) continue
-    // `expect` says the next plain word is what runs: the command word, or
-    // the script an interpreter (python, node, sudo, env, ...) was handed.
+
+    // Redirections first: `> out`, `>>out`, `2> err`, `< in`.
+    const rest: string[] = []
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i] ?? ''
+      const m = /^(\d*)(>>?|<)(.*)$/.exec(w)
+      if (!m) {
+        rest.push(w)
+        continue
+      }
+      const target = m[3] || words[++i] || ''
+      if (target.startsWith('&') || !usable(target)) continue
+      add(at(target), m[2] === '<' ? 'read' : 'write')
+    }
+
+    let k = 0
+    while (k < rest.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rest[k] ?? '')) k++ // VAR=x cmd
+    while (k < rest.length && /^(sudo|env|time|nice|command|builtin|xargs)$/.test(rest[k] ?? '')) k++
+    const head = rest[k]
+    if (!head) continue
+    const name = baseName(head).toLowerCase().replace(/\.exe$/, '')
+    const args = rest.slice(k + 1)
+
+    if (name === 'cd' || name === 'pushd' || name === 'set-location') {
+      const to = args.find(a => !a.startsWith('-'))
+      if (to && usable(to)) dir = at(to)
+      continue
+    }
+
+    if (READERS.has(name) || WRITERS.has(name)) {
+      const isInPlace = name === 'sed' && args.some(a => /^-[a-zA-Z]*i/.test(a) || a.startsWith('--in-place'))
+      const hasScriptFlag = args.some(a => a === '-e' || a === '-f' || a === '--regexp' || a === '--expression')
+      let skipPattern = PATTERN_FIRST.has(name) && !hasScriptFlag
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i] ?? ''
+        if (a === '-e' || a === '-f' || a === '--regexp' || a === '--expression') {
+          i++ // the flag's value is a pattern or script
+          continue
+        }
+        if (a.startsWith('-')) continue
+        if (a === '') continue // macOS `sed -i ''`: an empty backup suffix
+        if (skipPattern) {
+          skipPattern = false
+          continue
+        }
+        if (!usable(a)) continue
+        add(at(a), WRITERS.has(name) ? 'write' : isInPlace ? 'edit' : 'read')
+      }
+      continue
+    }
+
+    // Anything else: the program run, the script an interpreter was handed,
+    // and other scripts it names.
     let expect = true
-    let first = true
-    for (const w of words) {
-      if (first && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) continue // VAR=x cmd
-      first = false
+    for (const w of rest.slice(k)) {
       if (w.startsWith('-')) continue
-      const plain = w.length > 1 && !w.includes('://') && !/[*?{}$`<>]/.test(w)
+      const plain = w.length > 1 && usable(w)
       const pathLike = /[\\/]/.test(w)
       if (expect) {
-        if (plain && (pathLike || isScriptPath(w))) found.set(w, 'exec')
+        if (plain && (pathLike || isScriptPath(w))) add(at(w), 'exec')
         expect = INTERPRETERS.test(baseName(w))
         continue
       }
-      if (plain && isScriptPath(w) && !found.has(w)) found.set(w, 'shell')
+      if (plain && isScriptPath(w)) add(at(w), 'shell')
     }
   }
   return [...found].map(([path, op]) => ({ path, op }))

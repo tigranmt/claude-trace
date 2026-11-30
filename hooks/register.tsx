@@ -91,8 +91,11 @@ async function resolveFiles($: EngineInterface, rec: TaskRecord): Promise<FileOp
       const real = st.realPath ?? abs
       out.push({ path: real, op, isScript: op === 'exec' || isExecutablePath(real) })
     } catch {
-      // A shell word that names no file: not something it touched.
-      if (op === 'read' || op === 'write' || op === 'edit') {
+      // From the shell, a word that names no file is a pattern, a line range
+      // or the like: not something it touched. From Read/Write/Edit, the file
+      // was real when the tool ran (it may have moved since).
+      const isShell = rec.tool === 'Bash' || rec.tool === 'PowerShell'
+      if (!isShell && (op === 'read' || op === 'write' || op === 'edit')) {
         out.push({ path: abs, op, isScript: isExecutablePath(abs) })
       }
     }
@@ -153,6 +156,28 @@ async function backfill($: EngineInterface) {
     const parsed = parseTranscript(text, loadAt)
     await update($, noticeA, () => '')
 
+    // Subagents' own tool calls live in their transcripts, not the main one.
+    try {
+      const dir = subagentsDir(transcriptPath)
+      const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/'
+      const subs = (await $.fs.list(dir))
+        .filter(f => /^agent-.+\.jsonl$/.test(f.name))
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+        .slice(0, 30)
+      for (const f of subs) {
+        const agentId = f.name.slice(6, -6)
+        const path = `${dir}${sep}${f.name}`
+        const size = (await $.fs.stat(path)).size
+        const from = Math.max(0, size - 16 * 1024 * 1024)
+        const sub = parseTranscript(await $.fs.read(path, { as: 'text', offset: from, length: size - from }), loadAt)
+        for (const t of sub.tasks) parsed.tasks.push({ ...t, agentId })
+        parsed.skills.push(...sub.skills)
+      }
+      parsed.tasks.sort((a, b) => a.startedAt + a.durationMs - (b.startedAt + b.durationMs))
+    } catch {
+      // No subagents folder yet.
+    }
+
     // Resolve files only for the most recent tasks that could touch any.
     const touching = parsed.tasks.filter(t => pathsOf(t.tool, t.args).length > 0).slice(-60)
     const filesById = new Map<string, FileOp[]>()
@@ -164,8 +189,10 @@ async function backfill($: EngineInterface) {
     let mcp = [] as ReturnType<typeof bumpMcp>
     let skills = [] as ReturnType<typeof bumpSkill>
     let cache = EMPTY_CACHE
+    // A call seen live is also in a transcript once written: count it once.
+    const liveIds = new Set(liveTasks.map(t => t.id))
     const all = [
-      ...parsed.tasks.map(t => ({ ...t, files: filesById.get(t.id) ?? [] })),
+      ...parsed.tasks.filter(t => !liveIds.has(t.id)).map(t => ({ ...t, files: filesById.get(t.id) ?? [] })),
       ...liveTasks,
     ]
     for (const t of all) {
@@ -446,7 +473,7 @@ export const register: Register = on => {
           durationMs: end - startedAt,
           isError: !result || result.isError === true || typeof result.deny === 'string',
           agentId: e.agentId,
-          cwd: '',
+          cwd: sessionCwd,
         }
         await update($, statsA, s => ({ ...(s ?? EMPTY_STATS), running: Math.max(0, (s?.running ?? 1) - 1) }))
         const files = await resolveFiles($, rec)

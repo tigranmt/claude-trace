@@ -81,8 +81,28 @@ test('the transcript parses into tasks, usage and skills', async () => {
 test('shell commands name the scripts they run', async () => {
   expect(scriptsInCommand('python3 ./scripts/build.py --fast && cat notes.ts | ./bin/run')).toEqual([
     { path: './scripts/build.py', op: 'exec' },
-    { path: 'notes.ts', op: 'shell' },
+    { path: 'notes.ts', op: 'read' },
     { path: './bin/run', op: 'exec' },
+  ])
+  // Reading through the shell, as the redis session did: patterns and line
+  // ranges are skipped, a `cd` is followed.
+  expect(scriptsInCommand('sed -n 84,110p src/t_string.c; echo ----; sed -n 430,436p src/t_string.c')).toEqual([
+    { path: 'src/t_string.c', op: 'read' },
+  ])
+  expect(scriptsInCommand('grep -n "^void setCommand" src/t_string.c src/db.c | head -40')).toEqual([
+    { path: 'src/t_string.c', op: 'read' },
+    { path: 'src/db.c', op: 'read' },
+  ])
+  expect(scriptsInCommand('cd /r/src && grep -n "^int rdbSave(" rdb.c aof.c; wc -l server.h')).toEqual([
+    { path: '/r/src/rdb.c', op: 'read' },
+    { path: '/r/src/aof.c', op: 'read' },
+    { path: '/r/src/server.h', op: 'read' },
+  ])
+  expect(scriptsInCommand("grep -e foo -n notes.md > out.txt 2>/dev/null; sed -i '' 's/a/b/' cfg.ini; touch new.log")).toEqual([
+    { path: 'out.txt', op: 'write' },
+    { path: 'notes.md', op: 'read' },
+    { path: 'cfg.ini', op: 'edit' },
+    { path: 'new.log', op: 'write' },
   ])
   expect(scriptsInCommand('git status; ls -la /tmp')).toEqual([])
   expect(revealArgv('windows', 'C:/x/y.ps1')).toEqual(['explorer.exe', '/select,C:\\x\\y.ps1'])
