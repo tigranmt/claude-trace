@@ -291,3 +291,32 @@ test('subagents are read from the session folder, each with its files', async ($
     await ui.unmount()
   }
 })
+
+test('a new session whose transcript is not written yet shows no error', async ($, on) => {
+  const clock = mock.clock(on)
+  await clock.set(T0 + 60_000)
+  on('command.register', () => ({ value: { command: 'trace' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.info', () => ({ value: { transcriptPath: '/home/me/.claude/projects/p/new.jsonl', platform: 'linux' } }))
+  on('session.usage', () => ({ value: { startedAt: T0, rateLimits: [], context: { window: 1 } } }))
+  on('fs.stat', () => {
+    throw new Error('ENOENT: no such file or directory')
+  })
+  on('fs.list', () => {
+    throw new Error('ENOENT: no such file or directory')
+  })
+  on('tool.call', () => ({ result: {} }))
+
+  await $.session.start({ cwd: '/proj', surface: 'vscode', isInteractive: true })
+  await clock.advance(50)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+
+  for (const surface of ['terminal', 'desktop', 'vscode'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ text: /Could not read/ })).toBeUndefined()
+    // What happened after the start is still traced.
+    expect(await ui.find({ type: 'Text', text: /Bash/ })).toBeTruthy()
+    await ui.unmount()
+  }
+})

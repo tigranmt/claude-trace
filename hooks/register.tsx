@@ -136,12 +136,22 @@ async function backfill($: EngineInterface) {
     configRoot = info.configRoot ?? ''
     platform = (info.platform ?? 'unknown') as Platform
     if (!transcriptPath) return
-    const st = await $.fs.stat(transcriptPath)
+    // A new session has a transcript path before the file exists: Claude Code
+    // writes it with the first message. No file yet means no history to read;
+    // what happens from now on is recorded live.
+    let st: Awaited<ReturnType<typeof $.fs.stat>>
+    try {
+      st = await $.fs.stat(transcriptPath)
+    } catch {
+      await update($, noticeA, () => '')
+      return
+    }
     const LIMIT = 48 * 1024 * 1024
     const offset = Math.max(0, st.size - LIMIT)
     let text = await $.fs.read(transcriptPath, { as: 'text', offset, length: st.size - offset })
     if (offset > 0) text = text.slice(text.indexOf('\n') + 1)
     const parsed = parseTranscript(text, loadAt)
+    await update($, noticeA, () => '')
 
     // Resolve files only for the most recent tasks that could touch any.
     const touching = parsed.tasks.filter(t => pathsOf(t.tool, t.args).length > 0).slice(-60)
