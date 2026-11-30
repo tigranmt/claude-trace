@@ -12,6 +12,9 @@ export const TOP_TASKS = 10
 export const MAX_FILES = 15
 export const MAX_FULL = 20000
 export const HISTORY = 32
+export const MAX_SKILLS = 20
+export const MAX_AGENTS = 20
+export const MAX_MCP = 20
 
 // ---------------------------------------------------------------- palette
 
@@ -454,7 +457,7 @@ export function bumpSkill(
     lastAt: at,
     source: source || old?.source || '',
   }
-  return [next, ...skills.filter(s => s.name !== name)]
+  return [next, ...skills.filter(s => s.name !== name)].slice(0, MAX_SKILLS)
 }
 
 export function mcpSplit(tool: string): { server: string; name: string } | undefined {
@@ -483,7 +486,7 @@ export function bumpMcp(
     lastAt: at,
     tools: [m.name, ...(old?.tools ?? []).filter(t => t !== m.name)].slice(0, 12),
   }
-  return [next, ...list.filter(x => x.server !== m.server)]
+  return [next, ...list.filter(x => x.server !== m.server)].slice(0, MAX_MCP)
 }
 
 // ---------------------------------------------------------------- cache

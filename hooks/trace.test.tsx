@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { fit, heatOf, parseTranscript, scriptsInCommand, EMPTY_CACHE, revealArgv, toolLabel, trimMiddle } from './lib'
+import { bumpMcp, bumpSkill, fit, heatOf, parseTranscript, scriptsInCommand, EMPTY_CACHE, revealArgv, toolLabel, trimMiddle } from './lib'
 
 const PANE = {
   plugin: 'cc-trace',
@@ -111,6 +111,16 @@ test('shell commands name the scripts they run', async () => {
   expect(short.length).toBe(30)
   expect(short.endsWith('0cb7297f.jsonl')).toBe(true)
   expect(fit('Bash', 6)).toBe('Bash  ')
+  // Skills keep the 20 most recent.
+  let skills = [] as ReturnType<typeof bumpSkill>
+  for (let i = 0; i < 25; i++) skills = bumpSkill(skills, `s${i}`, i * 10_000, 'tool')
+  expect(skills).toHaveLength(20)
+  expect(skills[0]?.name).toBe('s24')
+  // MCP servers keep the 20 most recently called.
+  let servers = [] as ReturnType<typeof bumpMcp>
+  for (let i = 0; i < 25; i++) servers = bumpMcp(servers, `mcp__srv${i}__t`, 10, false, i)
+  expect(servers).toHaveLength(20)
+  expect(servers[0]?.server).toBe('srv24')
   expect(fit('github·search_issues', 8)).toBe('github·…')
   expect(toolLabel('mcp__github__search_issues')).toBe('github·search_issues')
 })
@@ -166,6 +176,15 @@ test('the pane shows the backfilled session and a live call, on every surface', 
   for (const surface of ['terminal', 'desktop', 'vscode'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Text', text: '$0.432' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /≈ \$[\d.]+ per hour/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /tokens: fresh in 10\s+·\s+cached 20k\s+·\s+cache writes 21k\s+·\s+output 200/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: 'SLOWEST TASKS · TOP 10' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: 'FILES TOUCHED · LAST 15' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: 'SKILLS · LAST 20' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: 'AGENTS · LAST 20' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: 'MCP SERVERS · LAST 20' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /session hit · all 2 requests/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /hit % per request · last 32 \(2 so far\)/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /Messages/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /83\.3%/ })).toBeTruthy()
     expect(await ui.find({ text: /build\.py/ })).toBeTruthy()
@@ -287,7 +306,7 @@ test('subagents are read from the session folder, each with its files', async ($
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect(await ui.find({ type: 'Text', text: /2 run · 1 running/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /^1 running$/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: 'Explore' })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /haiku 5\.5 · 6\.6s · 3 tool calls/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /Bash×2, Grep/ })).toBeTruthy()

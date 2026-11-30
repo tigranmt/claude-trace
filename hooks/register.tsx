@@ -41,6 +41,12 @@ import {
   toolLabel,
   touchFile,
   trimMiddle,
+  HISTORY,
+  MAX_AGENTS,
+  MAX_FILES,
+  MAX_MCP,
+  MAX_SKILLS,
+  TOP_TASKS,
   parseAgentTranscript,
   shortModel,
   subagentsDir,
@@ -74,7 +80,6 @@ let sessionCwd = ''
 let configRoot = ''
 // Parsed subagent transcripts, by id, kept while the file's size is unchanged.
 const agentCache = new Map<string, { size: number; agent: TraceAgent }>()
-const MAX_AGENTS = 20
 const liveTasks: (TaskRecord & { files: FileOp[] })[] = []
 const liveUsage: { at: number; usage: UsageRow }[] = []
 const liveSkills: { name: string; at: number; source: string }[] = []
@@ -607,16 +612,24 @@ export const register: Register = on => {
       'estimate, not the bill',
       <Box flexDirection="column">
         <Box flexDirection="row" gap={2}>
-          <Text bold color={C.green}>
-            {cost !== undefined ? fmtUsd(cost) : '—'}
+          <Text>
+            <Text bold color={C.green}>
+              {cost !== undefined ? fmtUsd(cost) : '—'}
+            </Text>
+            <Text dimColor> total</Text>
           </Text>
-          {perHour !== undefined ? <Text color={C.teal}>{fmtUsd(perHour)}/h</Text> : null}
+          {perHour !== undefined ? (
+            <Text>
+              <Text color={C.teal}>{`≈ ${fmtUsd(perHour)}`}</Text>
+              <Text dimColor> per hour</Text>
+            </Text>
+          ) : null}
           {usage?.hasUnknownPrice ? <Text color={C.amber}>⚠ unpriced model</Text> : null}
         </Box>
         {dim(
-          `in ${fmtTok(cache?.input ?? 0)}  ·  cache read ${fmtTok(cache?.read ?? 0)}  ·  cache write ${fmtTok(
+          `tokens: fresh in ${fmtTok(cache?.input ?? 0)}  ·  cached ${fmtTok(cache?.read ?? 0)}  ·  cache writes ${fmtTok(
             cache?.write ?? 0,
-          )}  ·  out ${fmtTok(cache?.output ?? 0)}`,
+          )}  ·  output ${fmtTok(cache?.output ?? 0)}`,
         )}
       </Box>,
     )
@@ -681,7 +694,7 @@ export const register: Register = on => {
               <Text bold color={lifeHit >= 80 ? C.green : lifeHit >= 50 ? C.amber : C.rose}>
                 {lifeHit.toFixed(1)}%
               </Text>
-              <Text dimColor> session hit</Text>
+              <Text dimColor>{` session hit · all ${c.requests} requests`}</Text>
             </Text>
             <Text>
               <Text bold color={lastHit >= 80 ? C.green : lastHit >= 50 ? C.amber : C.rose}>
@@ -692,7 +705,7 @@ export const register: Register = on => {
           </Box>
           <Text>
             <Text color={C.teal}>{spark(c.history)}</Text>
-            <Text dimColor>{`  hit % of last ${c.history.length} requests`}</Text>
+            <Text dimColor>{`  hit % per request · last ${HISTORY}${c.history.length < HISTORY ? ` (${c.history.length} so far)` : ''}`}</Text>
           </Text>
           <Progress
             label={`${heatIcon} ${heat.label}`}
@@ -755,7 +768,7 @@ export const register: Register = on => {
       )
     })
     const tasksCard = card(
-      '⏱  SLOWEST TASKS',
+      `⏱  SLOWEST TASKS · TOP ${TOP_TASKS}`,
       C.orange,
       stats?.count
         ? `${stats.count} done · ${fmtMs(stats.totalMs)} total${stats.errors ? ` · ${stats.errors} failed` : ''}`
@@ -793,17 +806,17 @@ export const register: Register = on => {
       )
     })
     const filesCard = card(
-      '📄 FILES TOUCHED',
+      `📄 FILES TOUCHED · LAST ${MAX_FILES}`,
       C.amber,
-      `last ${fileRows.length}`,
+      '',
       fileRows.length ? <Box flexDirection="column">{fileRows}</Box> : dim('No files yet.'),
     )
 
     // ------------------------------------------------ skills + MCP
     const skillsCard = card(
-      '✦  SKILLS',
+      `✦  SKILLS · LAST ${MAX_SKILLS}`,
       C.pink,
-      `${(skills ?? []).length} used`,
+      '',
       (skills ?? []).length ? (
         <Box flexDirection="column">
           {(skills ?? []).map(s => (
@@ -823,9 +836,9 @@ export const register: Register = on => {
     )
 
     const mcpCard = card(
-      '⛓  MCP SERVERS',
+      `⛓  MCP SERVERS · LAST ${MAX_MCP}`,
       C.indigo,
-      `${(mcp ?? []).length} invoked`,
+      '',
       (mcp ?? []).length ? (
         <Box flexDirection="column">
           {(mcp ?? []).map((m, i) => (
@@ -890,9 +903,9 @@ export const register: Register = on => {
       )
     })
     const agentsCard = card(
-      '🤖 AGENTS',
+      `🤖 AGENTS · LAST ${MAX_AGENTS}`,
       C.teal,
-      agentList.length ? `${agentList.length} run${running ? ` · ${running} running` : ''}` : '',
+      running ? `${running} running` : '',
       agentRows.length ? (
         <Box flexDirection="column">
           {agentRows}
