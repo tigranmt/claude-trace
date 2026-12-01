@@ -1,0 +1,37 @@
+# Type files Claude Code writes when it loads the plugin (tsconfig.json extends them)
+.claude-plugin/types/
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# macOS
+.DS_Store
+._*
+
+# Windows
+Thumbs.db
+desktop.ini
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*~
+
+# Dependencies and build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Logs
+*.log
+npm-debug.log*
+
+# Secrets
+.env
+.env.*
+
+# Git bundles and archives
+*.bundle
+*.zip
+*.tgz
