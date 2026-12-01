@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { bumpMcp, bumpSkill, fit, heatOf, parseTranscript, scriptsInCommand, EMPTY_CACHE, revealArgv, toolLabel, trimMiddle } from './lib'
+import { READ_CHUNK, bumpMcp, bumpSkill, failureReason, fit, readLinesFrom, heatOf, parseTranscript, scriptsInCommand, EMPTY_CACHE, revealArgv, toolLabel, trimMiddle } from './lib'
 
 const PANE = {
   plugin: 'cc-trace',
@@ -58,7 +58,7 @@ const TRANSCRIPT = [
     message: {
       role: 'user',
       content: [
-        { type: 'tool_result', tool_use_id: 't2', content: 'x', is_error: true },
+        { type: 'tool_result', tool_use_id: 't2', content: 'Exit code 2\nrate limited by server', is_error: true },
         { type: 'tool_result', tool_use_id: 't3', content: 'y' },
       ],
     },
@@ -183,6 +183,8 @@ test('the pane shows the backfilled session and a live call, on every surface', 
     expect(await ui.find({ type: 'Text', text: 'SKILLS · LAST 20' })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: 'AGENTS · LAST 20' })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: 'MCP SERVERS · LAST 20' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: 'FAILED TASKS · LAST 10' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /exit 2 · rate limited by server/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /session hit · all 2 requests/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /hit % per request · last 32 \(2 so far\)/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /Messages/ })).toBeTruthy()
@@ -358,4 +360,28 @@ test('a new session whose transcript is not written yet shows no error', async (
     expect(await ui.find({ type: 'Text', text: /Bash/ })).toBeTruthy()
     await ui.unmount()
   }
+})
+
+test('failed tasks keep their reason and error text', async () => {
+  expect(failureReason('Exit code 1\n\nNo such file or directory')).toBe('exit 1 · No such file or directory')
+  expect(failureReason("The user doesn't want to proceed with this tool use.")).toBe('declined by you')
+  expect(failureReason('')).toBe('failed, no message')
+  const p = parseTranscript(TRANSCRIPT)
+  expect(p.tasks.find(t => t.id === 't2')?.error).toBe('Exit code 2\nrate limited by server')
+  expect(p.tasks.find(t => t.id === 't1')?.error).toBeUndefined()
+})
+
+test('a file bigger than one read is read whole, never split mid-line', async () => {
+  const content = `${'x'.repeat(999)}\n`.repeat(9000) // about 9 MB: more than two reads
+  const lengths: number[] = []
+  const readAt = async (offset: number, length: number) => {
+    if (length > READ_CHUNK) throw new Error(`length ${length} is more than ${READ_CHUNK}`)
+    lengths.push(length)
+    return content.slice(offset, offset + length)
+  }
+  expect(await readLinesFrom(readAt, 0, content.length)).toBe(content)
+  expect(lengths.length).toBeGreaterThan(1)
+  // From the middle of a line, the partial line is dropped and reading resumes at the next line.
+  const from = 12345
+  expect(await readLinesFrom(readAt, from, content.length)).toBe(content.slice(content.indexOf('\n', from) + 1))
 })

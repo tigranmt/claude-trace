@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { TraceAgent, TraceCategory, TraceUsage } from '../types'
+import type { TraceAgent, TraceCategory, TraceFailure, TraceUsage } from '../types'
 import {
   C,
   EMPTY_CACHE,
@@ -41,6 +41,11 @@ import {
   toolLabel,
   touchFile,
   trimMiddle,
+  readLinesFrom,
+  MAX_FAILURES,
+  failureReason,
+  pushFailure,
+  resultText,
   HISTORY,
   MAX_AGENTS,
   MAX_FILES,
@@ -71,6 +76,7 @@ const expandedA = atom({ plugin: 'cc-trace', key: 'expanded' } as const, '', { s
 const nowA = atom({ plugin: 'cc-trace', key: 'now' } as const, 0, { shape: 'now-1' })
 const noticeA = atom({ plugin: 'cc-trace', key: 'notice' } as const, '', { shape: 'notice-1' })
 const agentsA = atom({ plugin: 'cc-trace', key: 'agents' } as const, [], { shape: 'agents-1' })
+const failuresA = atom({ plugin: 'cc-trace', key: 'failures' } as const, [], { shape: 'failures-1' })
 
 // Module state: lost on reload, which re-reads the transcript anyway.
 let loadAt = Number.POSITIVE_INFINITY
@@ -108,6 +114,30 @@ async function resolveFiles($: EngineInterface, rec: TaskRecord): Promise<FileOp
   return out
 }
 
+/** What a failed call's result says, as text. */
+function failMessage(result: unknown): string {
+  const r = (result ?? {}) as { text?: unknown; deny?: unknown }
+  if (typeof r.text === 'string') return r.text
+  if (typeof r.deny === 'string') return r.deny
+  return ''
+}
+
+function failureOf(rec: TaskRecord): TraceFailure {
+  const d = describeTask(rec.tool, rec.args)
+  const error = rec.error ?? ''
+  return {
+    id: rec.id,
+    tool: rec.tool,
+    summary: d.summary,
+    full: d.full,
+    lang: d.lang,
+    startedAt: rec.startedAt,
+    reason: failureReason(error),
+    detail: error.slice(0, 2000),
+    agentId: rec.agentId,
+  }
+}
+
 async function applyTask($: EngineInterface, rec: TaskRecord, files: FileOp[]) {
   const d = describeTask(rec.tool, rec.args)
   await update($, tasksA, list =>
@@ -124,6 +154,9 @@ async function applyTask($: EngineInterface, rec: TaskRecord, files: FileOp[]) {
     }),
   )
   await update($, statsA, s => addStats(s ?? EMPTY_STATS, rec))
+  if (rec.isError) {
+    await update($, failuresA, list => pushFailure(list ?? [], failureOf(rec)))
+  }
   if (files.length) {
     await update($, filesA, list =>
       files.reduce((acc, f) => touchFile(acc, f, rec.startedAt + rec.durationMs), list ?? []),
@@ -137,6 +170,11 @@ async function applyTask($: EngineInterface, rec: TaskRecord, files: FileOp[]) {
 }
 
 /** Rebuilds every value from the transcript, then replays what this load saw live. */
+/** A transcript's bytes from `from` to `size`, as text, read in pieces. */
+function readTail($: EngineInterface, path: string, from: number, size: number): Promise<string> {
+  return readLinesFrom((offset, length) => $.fs.read(path, { as: 'text', offset, length }), from, size)
+}
+
 async function backfill($: EngineInterface) {
   try {
     const info = await $.session.info()
@@ -156,8 +194,7 @@ async function backfill($: EngineInterface) {
     }
     const LIMIT = 48 * 1024 * 1024
     const offset = Math.max(0, st.size - LIMIT)
-    let text = await $.fs.read(transcriptPath, { as: 'text', offset, length: st.size - offset })
-    if (offset > 0) text = text.slice(text.indexOf('\n') + 1)
+    const text = await readTail($, transcriptPath, offset, st.size)
     const parsed = parseTranscript(text, loadAt)
     await update($, noticeA, () => '')
 
@@ -174,7 +211,7 @@ async function backfill($: EngineInterface) {
         const path = `${dir}${sep}${f.name}`
         const size = (await $.fs.stat(path)).size
         const from = Math.max(0, size - 16 * 1024 * 1024)
-        const sub = parseTranscript(await $.fs.read(path, { as: 'text', offset: from, length: size - from }), loadAt)
+        const sub = parseTranscript(await readTail($, path, from, size), loadAt)
         for (const t of sub.tasks) parsed.tasks.push({ ...t, agentId })
         parsed.skills.push(...sub.skills)
       }
@@ -189,6 +226,7 @@ async function backfill($: EngineInterface) {
     for (const t of touching) filesById.set(t.id, await resolveFiles($, t))
 
     let tasks = [] as ReturnType<typeof pushTop>
+    let failures = [] as TraceFailure[]
     let stats = { ...EMPTY_STATS }
     let files = [] as ReturnType<typeof touchFile>
     let mcp = [] as ReturnType<typeof bumpMcp>
@@ -200,6 +238,7 @@ async function backfill($: EngineInterface) {
       ...parsed.tasks.filter(t => !liveIds.has(t.id)).map(t => ({ ...t, files: filesById.get(t.id) ?? [] })),
       ...liveTasks,
     ]
+    for (const t of all) if (t.isError) failures = pushFailure(failures, failureOf(t))
     for (const t of all) {
       const d = describeTask(t.tool, t.args)
       tasks = pushTop(tasks, { ...d, id: t.id, tool: t.tool, startedAt: t.startedAt, durationMs: t.durationMs, isError: t.isError, agentId: t.agentId })
@@ -214,6 +253,7 @@ async function backfill($: EngineInterface) {
 
     const running = (await read($, statsA))?.running ?? 0
     await update($, tasksA, () => tasks)
+    await update($, failuresA, () => failures)
     await update($, statsA, () => ({ ...stats, running }))
     await update($, filesA, () => files)
     await update($, mcpA, () => mcp)
@@ -312,7 +352,7 @@ async function scanAgents($: EngineInterface) {
         continue
       }
       const offset = Math.max(0, size - 16 * 1024 * 1024)
-      const text = await $.fs.read(transcript, { as: 'text', offset, length: size - offset })
+      const text = await readTail($, transcript, offset, size)
       const stats = parseAgentTranscript(text)
       const type = String(meta.agentType ?? 'agent')
       const isBuiltIn = meta.isBuiltIn === true
@@ -479,6 +519,7 @@ export const register: Register = on => {
           isError: !result || result.isError === true || typeof result.deny === 'string',
           agentId: e.agentId,
           cwd: sessionCwd,
+          error: failMessage(result),
         }
         await update($, statsA, s => ({ ...(s ?? EMPTY_STATS), running: Math.max(0, (s?.running ?? 1) - 1) }))
         const files = await resolveFiles($, rec)
@@ -776,6 +817,40 @@ export const register: Register = on => {
       taskRows.length ? <Box flexDirection="column">{taskRows}</Box> : dim('No tool calls yet.'),
     )
 
+    // ------------------------------------------------ failed tasks
+    const failures = await read($, failuresA)
+    const failRows = (failures ?? []).map(f => {
+      const key = `fail:${f.id}`
+      const isOpen = expanded === key
+      const toggleFail = () => update($, expandedA, cur => (cur === key ? '' : key))
+      return (
+        <Box flexDirection="column">
+          <Button key={`fail-${f.id}`} plain onPress={toggleFail}>
+            <Text mono dimColor>{`${isOpen ? '▾' : '▸'} `}</Text>
+            <Text mono dimColor>{`${new Date(f.startedAt).toLocaleTimeString()}  `}</Text>
+            <Text mono bold color={C.rose}>{f.tool}</Text>
+            <Text color={C.rose} wrap="truncate-end">{`  ${f.reason}`}</Text>
+          </Button>
+          {isOpen ? (
+            <Box flexDirection="column" borderStyle="single" borderColor={C.rose} paddingX={1}>
+              {dim(`${f.agentId ? `subagent ${f.agentId}` : 'main'}  ·  ${f.summary}`)}
+              <Code source={f.full} language={f.lang} />
+              {f.detail ? <Code source={f.detail} language="text" /> : null}
+              {surface !== 'desktop' ? (
+                <Button key={`fcopy-${f.id}`} label="Copy command" variant="primary" onPress={pe => copy($, f.full, pe.surface, 'command')} />
+              ) : null}
+            </Box>
+          ) : null}
+        </Box>
+      )
+    })
+    const failuresCard = card(
+      `✖  FAILED TASKS · LAST ${MAX_FAILURES}`,
+      C.rose,
+      `${stats?.errors ?? 0} in session`,
+      failRows.length ? <Box flexDirection="column">{failRows}</Box> : dim('No failed tasks.'),
+    )
+
     // ------------------------------------------------ files
     const opColor: Record<string, string> = { read: C.cyan, edit: C.amber, write: C.green, exec: C.rose, shell: C.pink }
     // As in the session file row: text is cut to the room left of the button
@@ -939,6 +1014,7 @@ export const register: Register = on => {
         {contextCard}
         {cacheCard}
         {tasksCard}
+        {failuresCard}
         {filesCard}
         {skillsCard}
         {mcpCard}

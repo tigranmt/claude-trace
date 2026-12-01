@@ -81,6 +81,21 @@ export type TraceUsage = {
   platform: string
 }
 
+/** One failed (or declined) tool call, kept for investigation. */
+export type TraceFailure = {
+  id: string
+  tool: string
+  summary: string
+  full: string
+  lang: string
+  startedAt: number
+  /** One line: the exit code and the first line of its error. */
+  reason: string
+  /** The complete error text, as the transcript stored it. */
+  detail: string
+  agentId?: string
+}
+
 /** One subagent run, read from `<session>/subagents/agent-<id>.{meta.json,jsonl}`. */
 export type TraceAgent = {
   id: string
@@ -117,6 +132,7 @@ declare module 'claude-code' {
       now: Shaped<number>
       notice: Shaped<string>
       agents: Shaped<TraceAgent[]>
+      failures: Shaped<TraceFailure[]>
     }
   }
 }

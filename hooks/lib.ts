@@ -1,6 +1,7 @@
 // Pure helpers for claude-trace: no `$`, so they are easy to test.
 import type {
   TraceCache,
+  TraceFailure,
   TraceFile,
   TraceMcp,
   TraceSkill,
@@ -15,6 +16,7 @@ export const HISTORY = 32
 export const MAX_SKILLS = 20
 export const MAX_AGENTS = 20
 export const MAX_MCP = 20
+export const MAX_FAILURES = 10
 
 // ---------------------------------------------------------------- palette
 
@@ -306,6 +308,78 @@ export function scriptsInCommand(cmd: string): { path: string; op: string }[] {
   return [...found].map(([path, op]) => ({ path, op }))
 }
 
+/** The most one `fs.read` call returns: 4 MiB. */
+export const READ_CHUNK = 4 * 1024 * 1024
+
+/**
+ * Reads the bytes from `from` to `size` as text, in pieces of at most READ_CHUNK.
+ * Each piece is cut at its last line break and the next piece starts there, so
+ * no JSON line is split. From the middle of a line (from > 0), the partial line
+ * is dropped, as it is when reading the tail of a file.
+ */
+export async function readLinesFrom(
+  readAt: (offset: number, length: number) => Promise<string>,
+  from: number,
+  size: number,
+): Promise<string> {
+  const enc = new TextEncoder()
+  const out: string[] = []
+  let pos = from
+  let skipFirst = from > 0
+  while (pos < size) {
+    const len = Math.min(READ_CHUNK, size - pos)
+    const text = await readAt(pos, len)
+    const lastBreak = text.lastIndexOf('\n')
+    const isLast = pos + len >= size
+    const cut = isLast || lastBreak < 0 ? text.length : lastBreak + 1
+    let kept = text.slice(0, cut)
+    if (skipFirst) {
+      const i = kept.indexOf('\n')
+      if (i < 0) kept = ''
+      else {
+        kept = kept.slice(i + 1)
+        skipFirst = false
+      }
+    }
+    out.push(kept)
+    const used = enc.encode(text.slice(0, cut)).length
+    pos += used > 0 ? used : len
+  }
+  return out.join('')
+}
+
+/** The text a failed call's result carries. */
+export function resultText(c: unknown): string {
+  if (typeof c === 'string') return c
+  if (Array.isArray(c)) {
+    return c
+      .map(x => (x && typeof x === 'object' && 'text' in x ? String((x as { text: unknown }).text) : ''))
+      .join('\n')
+  }
+  return ''
+}
+
+/**
+ * One line saying why a call failed: "exit 1 · No such file or directory" for a
+ * shell command, "declined by you" for a refused tool use, else the first line.
+ */
+export function failureReason(text: string): string {
+  const t = text.trim()
+  if (!t) return 'failed, no message'
+  if (t.startsWith("The user doesn't want to proceed")) return 'declined by you'
+  const exit = /^Exit code (\d+)\n?/.exec(t)
+  if (exit) {
+    const first = t.slice(exit[0].length).split('\n').map(s => s.trim()).find(s => s) ?? ''
+    return oneLine(`exit ${exit[1]}${first ? ` · ${first}` : ''}`, 160)
+  }
+  return oneLine(t, 160)
+}
+
+/** Newest first; a call seen twice (live, then in a transcript) is kept once. */
+export function pushFailure(list: readonly TraceFailure[], f: TraceFailure, n = MAX_FAILURES): TraceFailure[] {
+  return [f, ...list.filter(x => x.id !== f.id)].slice(0, n)
+}
+
 // ---------------------------------------------------------------- tasks
 
 const RESERVED = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta', 'consent'])
@@ -565,6 +639,8 @@ export type TaskRecord = {
   isError: boolean
   agentId?: string
   cwd: string
+  /** The error text of a failed call. */
+  error?: string
 }
 
 export type UsageRecord = { at: number; usage: UsageRow }
@@ -640,6 +716,7 @@ export function parseTranscript(text: string, before = Infinity): Parsed {
           durationMs: Math.max(0, at - use.at),
           isError: b.is_error === true,
           cwd: use.cwd,
+          error: b.is_error === true ? resultText(b.content) : undefined,
         })
         if (use.tool === 'Skill' && typeof use.args.skill === 'string') {
           skills.push({ name: use.args.skill, at: use.at, source: 'tool' })
