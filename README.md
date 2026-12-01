@@ -1,6 +1,10 @@
-# Claude Trace (cc-trace)
+# Claude Trace (cc-trace) Anthropic Mod
 
-A Claude Code mod that sits in the middle of the current session and shows, live in a side pane ("Claude Trace"):
+Know what agent in the session invokes (being able to navigate to the exact location of a script or executable), what tasks fail and which of them are too slow. 
+Know what skills are invoked as a result of inference 
+Know what files were read and written. 
+Know about Agents and MCP servers invoked during session 
+Know costs
 
 - **Context composition**: every category in the context window (system prompt, tools, memory, skills, messages…), its tokens, its share of what is used and of the whole window, as a stacked bar.
 - **Prompt cache**: session-wide and last-request hit %, a sparkline of the hit % of the last 32 requests, and a heat gauge (HOT → WARM → COOLING → COLD) counting down the cache TTL (5 min or 1 h, detected).
