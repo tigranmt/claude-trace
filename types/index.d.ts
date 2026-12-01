@@ -131,6 +131,8 @@ declare module 'claude-code' {
       expanded: Shaped<string>
       now: Shaped<number>
       notice: Shaped<string>
+      /** Says what the history read at load left out, when a transcript was too large to read whole. */
+      historyNote: Shaped<string>
       agents: Shaped<TraceAgent[]>
       failures: Shaped<TraceFailure[]>
     }

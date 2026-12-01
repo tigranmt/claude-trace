@@ -57,9 +57,11 @@ export const SERIES = [
 
 export function fmtMs(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)}ms`
-  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`
-  const m = Math.floor(ms / 60_000)
-  const s = Math.round((ms % 60_000) / 1000)
+  // Round to whole seconds first, so 59.7s reads "1m", never "60s" or "1m 60s".
+  const totalS = Math.round(ms / 1000)
+  if (totalS < 60) return `${(ms / 1000).toFixed(ms < 9_950 ? 1 : 0)}s`
+  const m = Math.floor(totalS / 60)
+  const s = totalS % 60
   if (m < 60) return `${m}m${s ? ` ${s}s` : ''}`
   return `${Math.floor(m / 60)}h ${m % 60}m`
 }
@@ -311,41 +313,92 @@ export function scriptsInCommand(cmd: string): { path: string; op: string }[] {
 /** The most one `fs.read` call returns: 4 MiB. */
 export const READ_CHUNK = 4 * 1024 * 1024
 
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+/** The bytes a standard padded base64 string holds. */
+export function bytesOf(base64: string): Uint8Array {
+  const native = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }).fromBase64
+  if (typeof native === 'function') return native(base64)
+  const s = base64.replace(/[^A-Za-z0-9+/]/g, '')
+  const out = new Uint8Array(Math.floor((s.length * 3) / 4))
+  let n = 0
+  for (let i = 0; i < s.length; i += 4) {
+    const a = B64.indexOf(s.charAt(i))
+    const b = B64.indexOf(s.charAt(i + 1))
+    const c = i + 2 < s.length ? B64.indexOf(s.charAt(i + 2)) : 0
+    const d = i + 3 < s.length ? B64.indexOf(s.charAt(i + 3)) : 0
+    const v = (a << 18) | (b << 12) | (c << 6) | d
+    out[n++] = (v >> 16) & 255
+    if (i + 2 < s.length) out[n++] = (v >> 8) & 255
+    if (i + 3 < s.length) out[n++] = v & 255
+  }
+  return out.subarray(0, n)
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  if (parts.length === 1) return parts[0] ?? new Uint8Array(0)
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
+  let at = 0
+  for (const p of parts) {
+    out.set(p, at)
+    at += p.length
+  }
+  return out
+}
+
+export type ReadLinesOptions = {
+  /** `from` is the start of a line (where an earlier read ended), so nothing is dropped. */
+  atLineStart?: boolean
+  /** Leave out a last line with no line break yet (a file still being written). */
+  wholeLinesOnly?: boolean
+}
+
 /**
  * Reads the bytes from `from` to `size` as text, in pieces of at most READ_CHUNK.
- * Each piece is cut at its last line break and the next piece starts there, so
- * no JSON line is split. From the middle of a line (from > 0), the partial line
- * is dropped, as it is when reading the tail of a file.
+ * It works on bytes and decodes whole lines only, so a line longer than one
+ * piece, or a character cut between two pieces, comes out intact. From the
+ * middle of a line (from > 0 and not `atLineStart`), the partial line is
+ * dropped, as it is when reading the tail of a file. `end` is the byte offset
+ * just past the text returned: where the next read of the same file starts.
  */
 export async function readLinesFrom(
-  readAt: (offset: number, length: number) => Promise<string>,
+  readAt: (offset: number, length: number) => Promise<Uint8Array>,
   from: number,
   size: number,
-): Promise<string> {
-  const enc = new TextEncoder()
+  opts: ReadLinesOptions = {},
+): Promise<{ text: string; end: number }> {
+  const dec = new TextDecoder()
   const out: string[] = []
+  let pending: Uint8Array[] = [] // bytes after the last line break seen
+  let pendingLen = 0
   let pos = from
-  let skipFirst = from > 0
+  let skipFirst = from > 0 && !opts.atLineStart
   while (pos < size) {
-    const len = Math.min(READ_CHUNK, size - pos)
-    const text = await readAt(pos, len)
-    const lastBreak = text.lastIndexOf('\n')
-    const isLast = pos + len >= size
-    const cut = isLast || lastBreak < 0 ? text.length : lastBreak + 1
-    let kept = text.slice(0, cut)
+    let bytes = await readAt(pos, Math.min(READ_CHUNK, size - pos))
+    if (!bytes.length) break
+    pos += bytes.length
     if (skipFirst) {
-      const i = kept.indexOf('\n')
-      if (i < 0) kept = ''
-      else {
-        kept = kept.slice(i + 1)
-        skipFirst = false
-      }
+      const i = bytes.indexOf(10)
+      if (i < 0) continue // still inside the partial first line
+      bytes = bytes.subarray(i + 1)
+      skipFirst = false
     }
-    out.push(kept)
-    const used = enc.encode(text.slice(0, cut)).length
-    pos += used > 0 ? used : len
+    const last = bytes.lastIndexOf(10)
+    if (last < 0) {
+      pending.push(bytes)
+      pendingLen += bytes.length
+      continue
+    }
+    out.push(dec.decode(concatBytes([...pending, bytes.subarray(0, last + 1)])))
+    pending = [bytes.subarray(last + 1)]
+    pendingLen = bytes.length - last - 1
   }
-  return out.join('')
+  if (skipFirst) return { text: '', end: pos }
+  if (pendingLen && !opts.wholeLinesOnly) {
+    out.push(dec.decode(concatBytes(pending)))
+    return { text: out.join(''), end: pos }
+  }
+  return { text: out.join(''), end: pos - pendingLen }
 }
 
 /** The text a failed call's result carries. */
@@ -615,6 +668,88 @@ export function addUsage(c: TraceCache, u: UsageRow, at: number): TraceCache {
   }
 }
 
+// ---------------------------------------------------------------- merging
+// History (read from the transcript, before the mod loaded) and what was seen
+// live since are kept apart and merged when the pane is rebuilt. Live values
+// are bounded summaries, so a long session does not grow memory per call.
+
+/** The slowest of both lists. */
+export function mergeTasks(history: readonly TraceTask[], live: readonly TraceTask[]): TraceTask[] {
+  return live.reduce((acc, t) => pushTop(acc, t), [...history])
+}
+
+/** Newest first: everything live is newer than the history. */
+export function mergeFailures(history: readonly TraceFailure[], live: readonly TraceFailure[]): TraceFailure[] {
+  const ids = new Set(live.map(f => f.id))
+  return [...live, ...history.filter(f => !ids.has(f.id))].slice(0, MAX_FAILURES)
+}
+
+export function mergeStats(a: TraceTaskStats, b: TraceTaskStats, running: number): TraceTaskStats {
+  return { count: a.count + b.count, totalMs: a.totalMs + b.totalMs, errors: a.errors + b.errors, running }
+}
+
+/** Live files on top of the history's, newest first, counts and operations added up. */
+export function mergeFiles(history: readonly TraceFile[], live: readonly TraceFile[]): TraceFile[] {
+  let acc = [...history]
+  for (const f of [...live].reverse()) {
+    const old = acc.find(x => x.path === f.path)
+    const next: TraceFile = {
+      ...f,
+      ops: [...f.ops, ...(old?.ops ?? []).filter(o => !f.ops.includes(o))],
+      count: f.count + (old?.count ?? 0),
+      isScript: f.isScript || (old?.isScript ?? false),
+    }
+    acc = [next, ...acc.filter(x => x.path !== f.path)].slice(0, MAX_FILES)
+  }
+  return acc
+}
+
+export function mergeMcp(history: readonly TraceMcp[], live: readonly TraceMcp[]): TraceMcp[] {
+  let acc = [...history]
+  for (const m of [...live].reverse()) {
+    const old = acc.find(x => x.server === m.server)
+    const next: TraceMcp = {
+      ...m,
+      calls: m.calls + (old?.calls ?? 0),
+      errors: m.errors + (old?.errors ?? 0),
+      totalMs: m.totalMs + (old?.totalMs ?? 0),
+      tools: [...m.tools, ...(old?.tools ?? []).filter(t => !m.tools.includes(t))].slice(0, 12),
+    }
+    acc = [next, ...acc.filter(x => x.server !== m.server)].slice(0, MAX_MCP)
+  }
+  return acc
+}
+
+export function mergeSkills(history: readonly TraceSkill[], live: readonly TraceSkill[]): TraceSkill[] {
+  let acc = [...history]
+  for (const s of [...live].reverse()) {
+    const old = acc.find(x => x.name === s.name)
+    const next: TraceSkill = { ...s, count: s.count + (old?.count ?? 0), source: s.source || old?.source || '' }
+    acc = [next, ...acc.filter(x => x.name !== s.name)].slice(0, MAX_SKILLS)
+  }
+  return acc
+}
+
+/** The history's cache figures followed by the live ones. */
+export function mergeCache(a: TraceCache, b: TraceCache): TraceCache {
+  if (!b.requests) return a
+  if (!a.requests) return b
+  return {
+    requests: a.requests + b.requests,
+    input: a.input + b.input,
+    read: a.read + b.read,
+    write: a.write + b.write,
+    output: a.output + b.output,
+    lastAt: Math.max(a.lastAt, b.lastAt),
+    lastInput: b.lastInput,
+    lastRead: b.lastRead,
+    lastWrite: b.lastWrite,
+    isLongTtl: a.isLongTtl || b.isLongTtl,
+    history: [...a.history, ...b.history].slice(-HISTORY),
+    model: b.model || a.model,
+  }
+}
+
 export type Heat = { label: string; color: string; frac: number; ttlMs: number; leftMs: number }
 
 export function heatOf(c: TraceCache, now: number): Heat {
@@ -742,14 +877,32 @@ export type AgentTranscriptStats = {
   model: string
 }
 
+/**
+ * What has been read of a subagent's transcript so far, so a transcript that
+ * grows is read on from where the last read stopped, never again from the start.
+ */
+export type AgentAcc = {
+  startedAt: number
+  endedAt: number
+  model: string
+  tokens: number
+  tools: Map<string, number>
+  seen: Set<string>
+}
+
+export function newAgentAcc(): AgentAcc {
+  return { startedAt: 0, endedAt: 0, model: '', tokens: 0, tools: new Map(), seen: new Set() }
+}
+
 /** Reads a subagent's JSONL transcript: its span, tool calls, requests and tokens. */
 export function parseAgentTranscript(text: string): AgentTranscriptStats {
-  let startedAt = 0
-  let endedAt = 0
-  let model = ''
-  const tools = new Map<string, number>()
-  const seen = new Set<string>()
-  let tokens = 0
+  return agentStats(addAgentLines(newAgentAcc(), text))
+}
+
+/** Adds more lines of a subagent's transcript to what was read before. */
+export function addAgentLines(acc: AgentAcc, text: string): AgentAcc {
+  let { startedAt, endedAt, model, tokens } = acc
+  const { tools, seen } = acc
   for (const line of text.split('\n')) {
     if (!line.startsWith('{')) continue
     let row: Row
@@ -783,15 +936,19 @@ export function parseAgentTranscript(text: string): AgentTranscriptStats {
       }
     }
   }
-  const list = [...tools].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count)
+  return { startedAt, endedAt, model, tokens, tools, seen }
+}
+
+export function agentStats(acc: AgentAcc): AgentTranscriptStats {
+  const list = [...acc.tools].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count)
   return {
-    startedAt,
-    endedAt,
+    startedAt: acc.startedAt,
+    endedAt: acc.endedAt,
     tools: list,
     toolCalls: list.reduce((n, t) => n + t.count, 0),
-    requests: seen.size,
-    tokens,
-    model,
+    requests: acc.seen.size,
+    tokens: acc.tokens,
+    model: acc.model,
   }
 }
 
@@ -829,25 +986,13 @@ export function revealArgv(platform: Platform, path: string): string[] {
 export function openDirArgv(platform: Platform, dir: string): string[] {
   switch (platform) {
     case 'macos':
-      return ['open', dir]
+      // `open` on an app bundle (a folder ending .app) launches the app: show it instead.
+      return /\.app\/?$/i.test(dir) ? ['open', '-R', dir] : ['open', dir]
     case 'windows':
       return ['explorer.exe', dir.replace(/\//g, '\\')]
     case 'wsl':
       return ['explorer.exe', dir]
     default:
       return ['xdg-open', dir]
-  }
-}
-
-/** argv that opens `path` with its default application. */
-export function openArgv(platform: Platform, path: string): string[] {
-  switch (platform) {
-    case 'macos':
-      return ['open', path]
-    case 'windows':
-    case 'wsl':
-      return ['explorer.exe', platform === 'windows' ? path.replace(/\//g, '\\') : path]
-    default:
-      return ['xdg-open', path]
   }
 }

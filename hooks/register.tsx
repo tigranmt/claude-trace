@@ -1,22 +1,37 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { TraceAgent, TraceCategory, TraceFailure, TraceUsage } from '../types'
+import type {
+  TraceAgent,
+  TraceCache,
+  TraceCategory,
+  TraceFailure,
+  TraceFile,
+  TraceMcp,
+  TraceSkill,
+  TraceTask,
+  TraceTaskStats,
+  TraceUsage,
+} from '../types'
 import {
   C,
   EMPTY_CACHE,
   EMPTY_STATS,
   SERIES,
+  type AgentAcc,
   type FileOp,
   type Platform,
   type TaskRecord,
   type UsageRow,
+  addAgentLines,
   addStats,
   addUsage,
+  agentStats,
   argsOf,
   baseName,
   bumpMcp,
   bumpSkill,
+  bytesOf,
   describeTask,
   dirName,
   durColor,
@@ -30,6 +45,14 @@ import {
   isExecutablePath,
   joinPath,
   mcpSplit,
+  mergeCache,
+  mergeFailures,
+  mergeFiles,
+  mergeMcp,
+  mergeSkills,
+  mergeStats,
+  mergeTasks,
+  newAgentAcc,
   parseTranscript,
   pathsOf,
   pct,
@@ -42,17 +65,16 @@ import {
   touchFile,
   trimMiddle,
   readLinesFrom,
+  type ReadLinesOptions,
   MAX_FAILURES,
   failureReason,
   pushFailure,
-  resultText,
   HISTORY,
   MAX_AGENTS,
   MAX_FILES,
   MAX_MCP,
   MAX_SKILLS,
   TOP_TASKS,
-  parseAgentTranscript,
   shortModel,
   subagentsDir,
 } from './lib'
@@ -60,6 +82,10 @@ import {
 const PANE = 'cc-trace'
 // Columns the arrow and the rank ("▸ #10") get, plus a gap.
 const RANK_W = 7
+// How much of a transcript is read: the main one, and each subagent's.
+const MAIN_LIMIT = 48 * 1024 * 1024
+const SUB_LIMIT = 16 * 1024 * 1024
+const MAX_SUB_FILES = 30
 
 // Bump a tag when that value's fields change: old stored values are then
 // read as the initial value instead of a stale shape.
@@ -75,8 +101,30 @@ const usageA = atom({ plugin: 'cc-trace', key: 'usage' } as const, undefined as 
 const expandedA = atom({ plugin: 'cc-trace', key: 'expanded' } as const, '', { shape: 'expanded-1' })
 const nowA = atom({ plugin: 'cc-trace', key: 'now' } as const, 0, { shape: 'now-1' })
 const noticeA = atom({ plugin: 'cc-trace', key: 'notice' } as const, '', { shape: 'notice-1' })
+const historyNoteA = atom({ plugin: 'cc-trace', key: 'historyNote' } as const, '', { shape: 'history-note-1' })
 const agentsA = atom({ plugin: 'cc-trace', key: 'agents' } as const, [], { shape: 'agents-1' })
 const failuresA = atom({ plugin: 'cc-trace', key: 'failures' } as const, [], { shape: 'failures-1' })
+
+/** Everything the cards show but the context, the agents and the usage figures. */
+type Summary = {
+  tasks: TraceTask[]
+  failures: TraceFailure[]
+  stats: TraceTaskStats
+  files: TraceFile[]
+  mcp: TraceMcp[]
+  skills: TraceSkill[]
+  cache: TraceCache
+}
+
+const emptySummary = (): Summary => ({
+  tasks: [],
+  failures: [],
+  stats: { ...EMPTY_STATS },
+  files: [],
+  mcp: [],
+  skills: [],
+  cache: EMPTY_CACHE,
+})
 
 // Module state: lost on reload, which re-reads the transcript anyway.
 let loadAt = Number.POSITIVE_INFINITY
@@ -84,11 +132,30 @@ let platform: Platform = 'unknown'
 let transcriptPath = ''
 let sessionCwd = ''
 let configRoot = ''
-// Parsed subagent transcripts, by id, kept while the file's size is unchanged.
-const agentCache = new Map<string, { size: number; agent: TraceAgent }>()
-const liveTasks: (TaskRecord & { files: FileOp[] })[] = []
-const liveUsage: { at: number; usage: UsageRow }[] = []
-const liveSkills: { name: string; at: number; source: string }[] = []
+// What the transcript held before this load, read once (and again on ⟳).
+let history: Summary | undefined
+let historyPath = ''
+// What happened since this load: bounded summaries, never the calls themselves.
+let live = emptySummary()
+// Tool calls running now, by id: the "running" figure is its size.
+const inFlight = new Set<string>()
+// Subagent transcripts read so far, by id, read on from `end` as they grow.
+const agentCache = new Map<
+  string,
+  { size: number; end: number; acc: AgentAcc; meta: Record<string, unknown>; agent: TraceAgent }
+>()
+let timers: { cancel: () => void }[] = []
+
+/**
+ * Runs `fn` after every earlier call has finished, so a live tool call and a
+ * rebuild of the pane never interleave their reads and writes of the values.
+ */
+let chain: Promise<unknown> = Promise.resolve()
+function serial<T>(fn: () => Promise<T>): Promise<T> {
+  const p = chain.then(fn, fn)
+  chain = p.catch(() => undefined)
+  return p
+}
 
 // ---------------------------------------------------------------- recording
 
@@ -138,44 +205,123 @@ function failureOf(rec: TaskRecord): TraceFailure {
   }
 }
 
-async function applyTask($: EngineInterface, rec: TaskRecord, files: FileOp[]) {
+function taskOf(rec: TaskRecord): TraceTask {
   const d = describeTask(rec.tool, rec.args)
-  await update($, tasksA, list =>
-    pushTop(list ?? [], {
-      id: rec.id,
-      tool: rec.tool,
-      summary: d.summary,
-      full: d.full,
-      lang: d.lang,
-      startedAt: rec.startedAt,
-      durationMs: rec.durationMs,
-      isError: rec.isError,
-      agentId: rec.agentId,
-    }),
+  return {
+    id: rec.id,
+    tool: rec.tool,
+    summary: d.summary,
+    full: d.full,
+    lang: d.lang,
+    startedAt: rec.startedAt,
+    durationMs: rec.durationMs,
+    isError: rec.isError,
+    agentId: rec.agentId,
+  }
+}
+
+/** Adds one finished call to a summary. */
+function addTask(s: Summary, rec: TaskRecord, files: FileOp[]): Summary {
+  const at = rec.startedAt + rec.durationMs
+  return {
+    ...s,
+    tasks: pushTop(s.tasks, taskOf(rec)),
+    stats: addStats(s.stats, rec),
+    failures: rec.isError ? pushFailure(s.failures, failureOf(rec)) : s.failures,
+    files: files.reduce((acc, f) => touchFile(acc, f, at), s.files),
+    mcp: mcpSplit(rec.tool) ? bumpMcp(s.mcp, rec.tool, rec.durationMs, rec.isError, rec.startedAt) : s.mcp,
+  }
+}
+
+async function setRunning($: EngineInterface) {
+  await update($, statsA, s => ({ ...(s ?? EMPTY_STATS), running: inFlight.size }))
+}
+
+/** Writes history + live to the values the pane draws. Call inside `serial`. */
+async function publish($: EngineInterface) {
+  const h = history ?? emptySummary()
+  await update($, tasksA, () => mergeTasks(h.tasks, live.tasks))
+  await update($, failuresA, () => mergeFailures(h.failures, live.failures))
+  await update($, statsA, () => mergeStats(h.stats, live.stats, inFlight.size))
+  await update($, filesA, () => mergeFiles(h.files, live.files))
+  await update($, mcpA, () => mergeMcp(h.mcp, live.mcp))
+  await update($, skillsA, () => mergeSkills(h.skills, live.skills))
+  await update($, cacheA, () => mergeCache(h.cache, live.cache))
+}
+
+/** A file's bytes from `from` to `size`, as whole lines of text, read in pieces. */
+function readText(
+  $: EngineInterface,
+  path: string,
+  from: number,
+  size: number,
+  opts?: ReadLinesOptions,
+): Promise<{ text: string; end: number }> {
+  return readLinesFrom(
+    async (offset, length) => bytesOf((await $.fs.read(path, { as: 'bytes', offset, length })).base64),
+    from,
+    size,
+    opts,
   )
-  await update($, statsA, s => addStats(s ?? EMPTY_STATS, rec))
-  if (rec.isError) {
-    await update($, failuresA, list => pushFailure(list ?? [], failureOf(rec)))
-  }
-  if (files.length) {
-    await update($, filesA, list =>
-      files.reduce((acc, f) => touchFile(acc, f, rec.startedAt + rec.durationMs), list ?? []),
-    )
-  }
-  if (mcpSplit(rec.tool)) {
-    await update($, mcpA, list =>
-      bumpMcp(list ?? [], rec.tool, rec.durationMs, rec.isError, rec.startedAt),
-    )
-  }
 }
 
-/** Rebuilds every value from the transcript, then replays what this load saw live. */
-/** A transcript's bytes from `from` to `size`, as text, read in pieces. */
-function readTail($: EngineInterface, path: string, from: number, size: number): Promise<string> {
-  return readLinesFrom((offset, length) => $.fs.read(path, { as: 'text', offset, length }), from, size)
+/**
+ * Reads what happened before this load from the session's transcript and its
+ * subagents' transcripts. Only their ends are read when they are very large:
+ * `note` then says what was left out.
+ */
+async function readHistory($: EngineInterface, size: number): Promise<{ summary: Summary; note: string }> {
+  const offset = Math.max(0, size - MAIN_LIMIT)
+  const parsed = parseTranscript((await readText($, transcriptPath, offset, size)).text, loadAt)
+  const tasks = [...parsed.tasks]
+  const skills = [...parsed.skills]
+  let cut = offset > 0
+  let skippedAgents = 0
+
+  // Subagents' own tool calls live in their transcripts, not the main one.
+  try {
+    const dir = subagentsDir(transcriptPath)
+    const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/'
+    const all = (await $.fs.list(dir)).filter(f => /^agent-.+\.jsonl$/.test(f.name)).sort((a, b) => b.mtimeMs - a.mtimeMs)
+    skippedAgents = Math.max(0, all.length - MAX_SUB_FILES)
+    for (const f of all.slice(0, MAX_SUB_FILES)) {
+      const agentId = f.name.slice(6, -6)
+      const path = `${dir}${sep}${f.name}`
+      const subSize = (await $.fs.stat(path)).size
+      const from = Math.max(0, subSize - SUB_LIMIT)
+      if (from > 0) cut = true
+      const sub = parseTranscript((await readText($, path, from, subSize)).text, loadAt)
+      for (const t of sub.tasks) tasks.push({ ...t, agentId })
+      skills.push(...sub.skills)
+    }
+  } catch {
+    // No subagents folder yet.
+  }
+  tasks.sort((a, b) => a.startedAt + a.durationMs - (b.startedAt + b.durationMs))
+
+  // Resolve files only for the most recent tasks that could touch any.
+  const touching = tasks.filter(t => pathsOf(t.tool, t.args).length > 0).slice(-60)
+  const filesById = new Map<string, FileOp[]>()
+  for (const t of touching) filesById.set(t.id, await resolveFiles($, t))
+
+  let summary = emptySummary()
+  for (const t of tasks) summary = addTask(summary, t, filesById.get(t.id) ?? [])
+  for (const s of skills.sort((a, b) => a.at - b.at)) summary.skills = bumpSkill(summary.skills, s.name, s.at, s.source)
+  for (const u of parsed.usage) summary.cache = addUsage(summary.cache, u.usage, u.at)
+
+  const notes = [
+    cut ? 'only the last part of a very large transcript was read' : '',
+    skippedAgents ? `the ${skippedAgents} oldest subagent transcript${skippedAgents === 1 ? ' was' : 's were'} not read` : '',
+  ].filter(Boolean)
+  const note = notes.length ? `History before this load is partial: ${notes.join('; ')}.` : ''
+  return { summary, note }
 }
 
-async function backfill($: EngineInterface) {
+/**
+ * Rebuilds every value from the transcript (read once per load, again when
+ * `force`), then adds what this load saw live.
+ */
+async function backfill($: EngineInterface, force = false) {
   try {
     const info = await $.session.info()
     transcriptPath = info.transcriptPath
@@ -192,73 +338,14 @@ async function backfill($: EngineInterface) {
       await update($, noticeA, () => '')
       return
     }
-    const LIMIT = 48 * 1024 * 1024
-    const offset = Math.max(0, st.size - LIMIT)
-    const text = await readTail($, transcriptPath, offset, st.size)
-    const parsed = parseTranscript(text, loadAt)
+    if (force || !history || historyPath !== transcriptPath) {
+      const r = await readHistory($, st.size)
+      history = r.summary
+      historyPath = transcriptPath
+      await update($, historyNoteA, () => r.note)
+    }
     await update($, noticeA, () => '')
-
-    // Subagents' own tool calls live in their transcripts, not the main one.
-    try {
-      const dir = subagentsDir(transcriptPath)
-      const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/'
-      const subs = (await $.fs.list(dir))
-        .filter(f => /^agent-.+\.jsonl$/.test(f.name))
-        .sort((a, b) => b.mtimeMs - a.mtimeMs)
-        .slice(0, 30)
-      for (const f of subs) {
-        const agentId = f.name.slice(6, -6)
-        const path = `${dir}${sep}${f.name}`
-        const size = (await $.fs.stat(path)).size
-        const from = Math.max(0, size - 16 * 1024 * 1024)
-        const sub = parseTranscript(await readTail($, path, from, size), loadAt)
-        for (const t of sub.tasks) parsed.tasks.push({ ...t, agentId })
-        parsed.skills.push(...sub.skills)
-      }
-      parsed.tasks.sort((a, b) => a.startedAt + a.durationMs - (b.startedAt + b.durationMs))
-    } catch {
-      // No subagents folder yet.
-    }
-
-    // Resolve files only for the most recent tasks that could touch any.
-    const touching = parsed.tasks.filter(t => pathsOf(t.tool, t.args).length > 0).slice(-60)
-    const filesById = new Map<string, FileOp[]>()
-    for (const t of touching) filesById.set(t.id, await resolveFiles($, t))
-
-    let tasks = [] as ReturnType<typeof pushTop>
-    let failures = [] as TraceFailure[]
-    let stats = { ...EMPTY_STATS }
-    let files = [] as ReturnType<typeof touchFile>
-    let mcp = [] as ReturnType<typeof bumpMcp>
-    let skills = [] as ReturnType<typeof bumpSkill>
-    let cache = EMPTY_CACHE
-    // A call seen live is also in a transcript once written: count it once.
-    const liveIds = new Set(liveTasks.map(t => t.id))
-    const all = [
-      ...parsed.tasks.filter(t => !liveIds.has(t.id)).map(t => ({ ...t, files: filesById.get(t.id) ?? [] })),
-      ...liveTasks,
-    ]
-    for (const t of all) if (t.isError) failures = pushFailure(failures, failureOf(t))
-    for (const t of all) {
-      const d = describeTask(t.tool, t.args)
-      tasks = pushTop(tasks, { ...d, id: t.id, tool: t.tool, startedAt: t.startedAt, durationMs: t.durationMs, isError: t.isError, agentId: t.agentId })
-      stats = addStats(stats, t)
-      for (const f of t.files) files = touchFile(files, f, t.startedAt + t.durationMs)
-      if (mcpSplit(t.tool)) mcp = bumpMcp(mcp, t.tool, t.durationMs, t.isError, t.startedAt)
-    }
-    for (const s of [...parsed.skills, ...liveSkills].sort((a, b) => a.at - b.at)) {
-      skills = bumpSkill(skills, s.name, s.at, s.source)
-    }
-    for (const u of [...parsed.usage, ...liveUsage]) cache = addUsage(cache, u.usage, u.at)
-
-    const running = (await read($, statsA))?.running ?? 0
-    await update($, tasksA, () => tasks)
-    await update($, failuresA, () => failures)
-    await update($, statsA, () => ({ ...stats, running }))
-    await update($, filesA, () => files)
-    await update($, mcpA, () => mcp)
-    await update($, skillsA, () => skills)
-    await update($, cacheA, () => cache)
+    await serial(() => publish($))
   } catch (err) {
     await update($, noticeA, () => `Could not read the transcript: ${String(err)}`)
   }
@@ -315,8 +402,32 @@ async function findDefinition($: EngineInterface, type: string): Promise<string 
   return undefined
 }
 
-/** Reads every subagent this session ran from its files on disk. */
+let isScanning = false
+let isRescanAsked = false
+
+/**
+ * Reads the subagents this session ran from their files on disk. A finished
+ * agent whose transcript has not changed is not read again; a running one is
+ * read on from where the last scan stopped. Overlapping calls run one after
+ * the other.
+ */
 async function scanAgents($: EngineInterface) {
+  if (isScanning) {
+    isRescanAsked = true
+    return
+  }
+  isScanning = true
+  try {
+    do {
+      isRescanAsked = false
+      await scanAgentsOnce($)
+    } while (isRescanAsked)
+  } finally {
+    isScanning = false
+  }
+}
+
+async function scanAgentsOnce($: EngineInterface) {
   try {
     if (!transcriptPath) return
     const dir = subagentsDir(transcriptPath)
@@ -327,11 +438,15 @@ async function scanAgents($: EngineInterface) {
       return // no subagent has run yet
     }
     const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/'
+    const byName = new Map(entries.map(f => [f.name, f]))
+    // The most recently written transcripts: enough to fill the card, running ones included.
+    const found = entries
+      .map(f => /^agent-(.+)\.meta\.json$/.exec(f.name)?.[1])
+      .filter((id): id is string => !!id && byName.has(`agent-${id}.jsonl`))
+      .sort((a, b) => (byName.get(`agent-${b}.jsonl`)?.mtimeMs ?? 0) - (byName.get(`agent-${a}.jsonl`)?.mtimeMs ?? 0))
+      .slice(0, MAX_AGENTS * 2)
     const agents: TraceAgent[] = []
-    for (const entry of entries) {
-      const m = /^agent-(.+)\.meta\.json$/.exec(entry.name)
-      if (!m?.[1]) continue
-      const id = m[1]
+    for (const id of found) {
       const transcript = `${dir}${sep}agent-${id}.jsonl`
       let size = 0
       try {
@@ -339,21 +454,38 @@ async function scanAgents($: EngineInterface) {
       } catch {
         continue
       }
-      let meta: Record<string, unknown> = {}
-      try {
-        meta = JSON.parse(await $.fs.read(`${dir}${sep}${entry.name}`)) as Record<string, unknown>
-      } catch {
-        meta = {}
+      const cached = agentCache.get(id)
+      if (cached && cached.size === size && cached.agent.isFinished) {
+        agents.push(cached.agent)
+        continue
+      }
+      let meta = cached?.meta ?? {}
+      if (!cached || meta.finished !== true) {
+        try {
+          meta = JSON.parse(await $.fs.read(`${dir}${sep}agent-${id}.meta.json`)) as Record<string, unknown>
+        } catch {
+          // keep what was read before
+        }
       }
       const isFinished = meta.finished === true
-      const cached = agentCache.get(id)
       if (cached && cached.size === size && cached.agent.isFinished === isFinished) {
         agents.push(cached.agent)
         continue
       }
-      const offset = Math.max(0, size - 16 * 1024 * 1024)
-      const text = await readTail($, transcript, offset, size)
-      const stats = parseAgentTranscript(text)
+      // A running agent's last line may be half written: wait for its line break.
+      // A finished agent's file is complete, so its last line counts with or without one.
+      let acc: AgentAcc
+      let end: number
+      if (cached && size >= cached.end) {
+        const r = await readText($, transcript, cached.end, size, { atLineStart: true, wholeLinesOnly: !isFinished })
+        acc = addAgentLines(cached.acc, r.text)
+        end = r.end
+      } else {
+        const r = await readText($, transcript, Math.max(0, size - SUB_LIMIT), size, { wholeLinesOnly: !isFinished })
+        acc = addAgentLines(newAgentAcc(), r.text)
+        end = r.end
+      }
+      const stats = agentStats(acc)
       const type = String(meta.agentType ?? 'agent')
       const isBuiltIn = meta.isBuiltIn === true
       const agent: TraceAgent = {
@@ -370,11 +502,14 @@ async function scanAgents($: EngineInterface) {
         requests: stats.requests,
         tokens: stats.tokens,
         transcript,
-        definition: isBuiltIn ? undefined : await findDefinition($, type),
+        definition: isBuiltIn ? undefined : cached ? cached.agent.definition : await findDefinition($, type),
       }
-      agentCache.set(id, { size, agent })
+      agentCache.set(id, { size, end, acc, meta, agent })
       agents.push(agent)
     }
+    // Forget agents whose files are gone or no longer among the most recent.
+    const kept = new Set(found)
+    for (const id of agentCache.keys()) if (!kept.has(id)) agentCache.delete(id)
     agents.sort((a, b) => b.startedAt - a.startedAt)
     await update($, agentsA, () => agents.slice(0, MAX_AGENTS))
   } catch {
@@ -392,7 +527,7 @@ async function refreshAll($: EngineInterface) {
   isRefreshing = true
   try {
     await update($, noticeA, () => '')
-    await backfill($)
+    await backfill($, true)
     await refreshUsage($)
     await scanAgents($)
     const t = await $.clock.now()
@@ -469,26 +604,34 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     loadAt = await $.clock.now()
     sessionCwd = e.cwd ?? ''
-    liveTasks.length = 0
-    liveUsage.length = 0
-    liveSkills.length = 0
+    history = undefined
+    historyPath = ''
+    live = emptySummary()
+    inFlight.clear()
+    agentCache.clear()
+    // A "running" figure stored by an earlier load (one that stopped mid-call) is stale.
+    await setRunning($)
     await $.command.register({
       name: 'trace',
       description: 'Open the Claude Trace pane (live session tracer)',
     })
     void $.ui.open({ id: PANE, title: 'Claude Trace' })
-    $.clock.after(10, () => {
-      void backfill($)
-        .then(() => refreshUsage($))
-        .then(() => scanAgents($))
-    })
-    $.clock.every(5_000, () => {
-      void $.clock.now().then(t => update($, nowA, () => t))
-    })
-    $.clock.every(20_000, () => {
-      void refreshUsage($)
-      void scanAgents($)
-    })
+    // Never two sets of timers, should the session start again in this load.
+    for (const t of timers) t.cancel()
+    timers = [
+      $.clock.after(10, () => {
+        void backfill($)
+          .then(() => refreshUsage($))
+          .then(() => scanAgents($))
+      }),
+      $.clock.every(5_000, () => {
+        void $.clock.now().then(t => update($, nowA, () => t))
+      }),
+      $.clock.every(20_000, () => {
+        void refreshUsage($)
+        void scanAgents($)
+      }),
+    ]
     return next(e)
   })
 
@@ -501,12 +644,21 @@ export const register: Register = on => {
   // The middleman: every tool call passes through here and is timed.
   on('tool.call', async ($, e, next) => {
     const startedAt = await $.clock.now()
-    await update($, statsA, s => ({ ...(s ?? EMPTY_STATS), running: (s?.running ?? 0) + 1 }))
+    // The folder the call runs in now (after a `cd`, or a subagent's own), for relative paths.
+    let cwd = sessionCwd
+    try {
+      cwd = (await $.session.cwd()) || sessionCwd
+    } catch {
+      // the session's start folder
+    }
+    inFlight.add(e.tool_use_id)
+    await setRunning($)
     let result: Awaited<ReturnType<typeof next>> | undefined
     try {
       result = await next(e)
       return result
     } finally {
+      inFlight.delete(e.tool_use_id)
       try {
         const end = await $.clock.now()
         const raw = e as unknown as Record<string, unknown>
@@ -518,20 +670,24 @@ export const register: Register = on => {
           durationMs: end - startedAt,
           isError: !result || result.isError === true || typeof result.deny === 'string',
           agentId: e.agentId,
-          cwd: sessionCwd,
+          cwd,
           error: failMessage(result),
         }
-        await update($, statsA, s => ({ ...(s ?? EMPTY_STATS), running: Math.max(0, (s?.running ?? 1) - 1) }))
         const files = await resolveFiles($, rec)
-        liveTasks.push({ ...rec, files })
-        await applyTask($, rec, files)
-        if (rec.tool === 'Skill' && typeof rec.args.skill === 'string') {
-          const s = { name: rec.args.skill, at: startedAt, source: 'tool' }
-          liveSkills.push(s)
-          await update($, skillsA, list => bumpSkill(list ?? [], s.name, s.at, s.source))
-        }
+        await serial(async () => {
+          live = addTask(live, rec, files)
+          if (rec.tool === 'Skill' && typeof rec.args.skill === 'string') {
+            live = { ...live, skills: bumpSkill(live.skills, rec.args.skill, startedAt, 'tool') }
+          }
+          await publish($)
+        })
       } catch {
         // Tracing never gets in the way of a tool call.
+      }
+      try {
+        await setRunning($)
+      } catch {
+        // ignore
       }
     }
   }).catch(($, e, next) => next(e))
@@ -541,9 +697,10 @@ export const register: Register = on => {
     const r = await next(e)
     try {
       const at = await $.clock.now()
-      const s = { name: e.skill, at, source: String(e.source ?? '') }
-      liveSkills.push(s)
-      await update($, skillsA, list => bumpSkill(list ?? [], s.name, s.at, s.source))
+      await serial(async () => {
+        live = { ...live, skills: bumpSkill(live.skills, e.skill, at, String(e.source ?? '')) }
+        await update($, skillsA, () => mergeSkills(history?.skills ?? [], live.skills))
+      })
     } catch {
       // ignore
     }
@@ -557,8 +714,10 @@ export const register: Register = on => {
       if (r?.usage) {
         const at = await $.clock.now()
         const u = r.usage as UsageRow
-        liveUsage.push({ at, usage: u })
-        await update($, cacheA, c => addUsage(c ?? EMPTY_CACHE, u, at))
+        await serial(async () => {
+          live = { ...live, cache: addUsage(live.cache, u, at) }
+          await update($, cacheA, () => mergeCache(history?.cache ?? EMPTY_CACHE, live.cache))
+        })
       }
     } catch {
       // ignore
@@ -605,6 +764,7 @@ export const register: Register = on => {
       read($, noticeA),
       read($, agentsA),
     ])
+    const historyNote = await read($, historyNoteA)
     const now = Math.max(tick ?? 0, usage?.updatedAt ?? 0, await $.clock.now())
 
     const card = (title: string, color: string, right: string, body: RenderChildren) => (
@@ -644,6 +804,7 @@ export const register: Register = on => {
         </Text>
         {usage?.updatedAt ? dim(`updated ${fmtAgo(now - usage.updatedAt)}  ·  ⟳ re-reads everything`) : null}
         {notice ? <Text color={C.rose}>{notice}</Text> : null}
+        {historyNote ? <Text color={C.amber}>{historyNote}</Text> : null}
       </Box>
     )
 

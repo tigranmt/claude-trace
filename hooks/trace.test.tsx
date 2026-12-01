@@ -1,6 +1,30 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { READ_CHUNK, bumpMcp, bumpSkill, failureReason, fit, readLinesFrom, heatOf, parseTranscript, scriptsInCommand, EMPTY_CACHE, revealArgv, toolLabel, trimMiddle } from './lib'
+import {
+  READ_CHUNK,
+  addUsage,
+  bumpMcp,
+  bumpSkill,
+  bytesOf,
+  failureReason,
+  fit,
+  fmtMs,
+  readLinesFrom,
+  heatOf,
+  mergeCache,
+  mergeFiles,
+  mergeMcp,
+  mergeSkills,
+  mergeStats,
+  mergeTasks,
+  openDirArgv,
+  parseTranscript,
+  scriptsInCommand,
+  EMPTY_CACHE,
+  revealArgv,
+  toolLabel,
+  trimMiddle,
+} from './lib'
 
 const PANE = {
   plugin: 'cc-trace',
@@ -15,6 +39,19 @@ const PANE = {
     view: {},
   },
 } as const
+
+/** An `fs.read` mock that answers text, or bytes as base64 for `{ as: 'bytes', offset, length }`. */
+const fsRead = (get: (path: string) => string) => (_: unknown, e: unknown) => {
+  const { path, as, offset, length } = e as { path?: string; as?: string; offset?: number; length?: number }
+  const body = get(String(path ?? ''))
+  if (as !== 'bytes') return { value: body }
+  const all = new TextEncoder().encode(body)
+  const from = offset ?? 0
+  const part = all.subarray(from, length === undefined ? undefined : from + length)
+  let bin = ''
+  for (const b of part) bin += String.fromCharCode(b)
+  return { value: { base64: btoa(bin) } }
+}
 
 const T0 = Date.parse('2026-11-30T10:00:00.000Z')
 const iso = (ms: number) => new Date(T0 + ms).toISOString()
@@ -142,7 +179,7 @@ test('the pane shows the backfilled session and a live call, on every surface', 
   on('fs.stat', (_, e) => ({
     value: { kind: 'file', size: TRANSCRIPT.length, mtimeMs: 0, isLink: false, realPath: String((e as { path?: string }).path ?? '') },
   }))
-  on('fs.read', () => ({ value: TRANSCRIPT }))
+  on('fs.read', fsRead(() => TRANSCRIPT))
   on('session.usage', () => ({
     value: {
       startedAt: T0,
@@ -225,7 +262,7 @@ test('the folder button opens the complete path, never the shortened one', async
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.info', () => ({ value: { transcriptPath: '/t/s.jsonl', platform: 'macos' } }))
   on('session.usage', () => ({ value: { startedAt: T0, rateLimits: [], context: { window: 1 } } }))
-  on('fs.read', () => ({ value: '' }))
+  on('fs.read', fsRead(() => ''))
   on('fs.stat', (_, e) => {
     const path = String((e as { path?: string }).path ?? '')
     if (gone.has(path)) throw new Error('ENOENT')
@@ -290,7 +327,7 @@ test('subagents are read from the session folder, each with its files', async ($
       .filter(f => f.startsWith(dir))
       .map(f => ({ name: f.slice(dir.length + 1), kind: 'file', size: 1, mtimeMs: 0, isLink: false })),
   }))
-  on('fs.read', (_, e) => ({ value: files[String((e as { path?: string }).path)] ?? '' }))
+  on('fs.read', fsRead(path => files[path] ?? ''))
   on('fs.stat', (_, e) => {
     const path = String((e as { path?: string }).path ?? '')
     if (path === tp) return { value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false } }
@@ -372,16 +409,88 @@ test('failed tasks keep their reason and error text', async () => {
 })
 
 test('a file bigger than one read is read whole, never split mid-line', async () => {
-  const content = `${'x'.repeat(999)}\n`.repeat(9000) // about 9 MB: more than two reads
+  const content = new TextEncoder().encode(`${'x'.repeat(999)}\n`.repeat(9000)) // about 9 MB: more than two reads
   const lengths: number[] = []
   const readAt = async (offset: number, length: number) => {
     if (length > READ_CHUNK) throw new Error(`length ${length} is more than ${READ_CHUNK}`)
     lengths.push(length)
-    return content.slice(offset, offset + length)
+    return content.subarray(offset, offset + length)
   }
-  expect(await readLinesFrom(readAt, 0, content.length)).toBe(content)
+  const text = new TextDecoder().decode(content)
+  expect((await readLinesFrom(readAt, 0, content.length)).text).toBe(text)
   expect(lengths.length).toBeGreaterThan(1)
   // From the middle of a line, the partial line is dropped and reading resumes at the next line.
   const from = 12345
-  expect(await readLinesFrom(readAt, from, content.length)).toBe(content.slice(content.indexOf('\n', from) + 1))
+  expect((await readLinesFrom(readAt, from, content.length)).text).toBe(text.slice(text.indexOf('\n', from) + 1))
+})
+
+test('characters cut between reads and lines longer than a read come out intact', async () => {
+  // A line of 3-byte characters longer than one read: every read boundary cuts a character.
+  const long = `${'€'.repeat(Math.ceil(READ_CHUNK / 3) + 7)}é\n`
+  const text = `{"a":1}\n${long}{"b":"ü"}\n`
+  const bytes = new TextEncoder().encode(text)
+  const readAt = async (offset: number, length: number) => bytes.subarray(offset, offset + length)
+  const r = await readLinesFrom(readAt, 0, bytes.length)
+  expect(r.text).toBe(text)
+  expect(r.end).toBe(bytes.length)
+})
+
+test('a growing file is read on from where the last read stopped', async () => {
+  const enc = new TextEncoder()
+  let bytes = enc.encode('{"n":1}\n{"n":2')
+  const readAt = async (offset: number, length: number) => bytes.subarray(offset, offset + length)
+  const first = await readLinesFrom(readAt, 0, bytes.length, { wholeLinesOnly: true })
+  expect(first.text).toBe('{"n":1}\n')
+  bytes = enc.encode('{"n":1}\n{"n":2}\n{"n":3}\n')
+  const next = await readLinesFrom(readAt, first.end, bytes.length, { atLineStart: true, wholeLinesOnly: true })
+  expect(next.text).toBe('{"n":2}\n{"n":3}\n')
+  expect(next.end).toBe(bytes.length)
+})
+
+test('base64 decoding matches the bytes', async () => {
+  const bytes = new TextEncoder().encode('héllo €!\n')
+  let bin = ''
+  for (const b of bytes) bin += String.fromCharCode(b)
+  expect([...bytesOf(btoa(bin))]).toEqual([...bytes])
+})
+
+test('durations round to whole seconds before they become minutes', async () => {
+  expect(fmtMs(59_700)).toBe('1m')
+  expect(fmtMs(119_700)).toBe('2m')
+  expect(fmtMs(61_000)).toBe('1m 1s')
+  expect(fmtMs(9_960)).toBe('10s')
+  expect(fmtMs(1_500)).toBe('1.5s')
+})
+
+test('history and live values merge without losing or double counting', async () => {
+  const task = (id: string, durationMs: number) => ({
+    id, tool: 'Bash', summary: id, full: id, lang: 'bash', startedAt: 0, durationMs, isError: false,
+  })
+  const tasks = mergeTasks([task('a', 50), task('b', 10)], [task('c', 30), task('a', 50)])
+  expect(tasks.map(t => t.id)).toEqual(['a', 'c', 'b'])
+  expect(mergeStats({ count: 2, totalMs: 60, errors: 1, running: 9 }, { count: 1, totalMs: 30, errors: 0, running: 9 }, 0))
+    .toEqual({ count: 3, totalMs: 90, errors: 1, running: 0 })
+  const files = mergeFiles(
+    [{ path: '/x', ops: ['read'], lastAt: 1, count: 2, isScript: false }],
+    [{ path: '/x', ops: ['edit'], lastAt: 5, count: 1, isScript: false }],
+  )
+  expect(files).toEqual([{ path: '/x', ops: ['edit', 'read'], lastAt: 5, count: 3, isScript: false }])
+  const mcp = mergeMcp(
+    [{ server: 'gh', calls: 2, errors: 1, totalMs: 20, lastAt: 1, tools: ['a'] }],
+    [{ server: 'gh', calls: 1, errors: 0, totalMs: 5, lastAt: 9, tools: ['b'] }],
+  )
+  expect(mcp).toEqual([{ server: 'gh', calls: 3, errors: 1, totalMs: 25, lastAt: 9, tools: ['b', 'a'] }])
+  const skills = mergeSkills([{ name: 'pdf', count: 1, lastAt: 1, source: 'tool' }], [{ name: 'pdf', count: 2, lastAt: 9, source: '' }])
+  expect(skills).toEqual([{ name: 'pdf', count: 3, lastAt: 9, source: 'tool' }])
+  const u = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 9, cache_creation_input_tokens: 0 }
+  const cache = mergeCache(addUsage(EMPTY_CACHE, u, 1), addUsage(EMPTY_CACHE, { ...u, cache_read_input_tokens: 0 }, 2))
+  expect(cache.requests).toBe(2)
+  expect(cache.read).toBe(9)
+  expect(cache.lastRead).toBe(0)
+  expect(cache.history.length).toBe(2)
+})
+
+test('an app bundle is shown, never launched', async () => {
+  expect(openDirArgv('macos', '/Applications/Foo.app')).toEqual(['open', '-R', '/Applications/Foo.app'])
+  expect(openDirArgv('macos', '/Users/me/dir')).toEqual(['open', '/Users/me/dir'])
 })
