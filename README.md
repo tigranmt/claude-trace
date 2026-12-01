@@ -1,10 +1,10 @@
 # Claude Trace (cc-trace) Anthropic Mod
 
-Know what agent in the session invokes (being able to navigate to the exact location of a script or executable), what tasks fail and which of them are too slow. 
-Know what skills are invoked as a result of inference 
-Know what files were read and written. 
-Know about Agents and MCP servers invoked during session 
-Know costs
+- Know what agent in the session invokes (being able to navigate to the exact location of a script or executable), what tasks fail and which of them are too slow. 
+- Know what skills are invoked as a result of inference 
+- Know what files were read and written. 
+- Know about Agents and MCP servers invoked during session 
+- Know costs
 
 A Claude Code mod that sits in the middle of the current session and shows, live in a side pane ("Claude Trace"), these cards in this order:
 
