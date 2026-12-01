@@ -15,6 +15,16 @@ History from before the mod loaded is rebuilt from the transcript, so it can be 
 
 Works on macOS (`open -R`), Linux (`xdg-open`, falling back to `gio open`), Windows (`explorer /select,`) and WSL (`wslpath` + `explorer.exe`).
 
+## Screenshots
+
+The pane beside a session: the failed tasks, files touched and agents cards.
+
+![Claude Trace: failed tasks, files touched and agents](docs/images/pane-files-and-failures.jpg)
+
+The pane at the top of a session: cost, context composition, prompt cache and the slowest tasks.
+
+![Claude Trace: cost, context, prompt cache and slowest tasks](docs/images/pane-cost-context-cache.jpg)
+
 ## Use
 
 The pane opens when a session starts. Reopen it with `/trace`. It updates by itself; if it ever looks stale, the ⟳ button at the top re-reads everything from the session's files, and the line under the title says when it last updated.
