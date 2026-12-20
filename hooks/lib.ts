@@ -4,6 +4,7 @@ import type {
   TraceFailure,
   TraceFile,
   TraceMcp,
+  TraceModelUse,
   TraceSkill,
   TraceTask,
   TraceTaskStats,
@@ -750,6 +751,160 @@ export function mergeCache(a: TraceCache, b: TraceCache): TraceCache {
   }
 }
 
+// ---------------------------------------------------------------- models
+
+/**
+ * List price in USD per million tokens. `readX` overrides the cache-read multiplier
+ * for models with a deeper discount. `long` is a second rate card used when one
+ * request's prompt (fresh + cached + written) is over `over` tokens.
+ */
+export type Price = {
+  input: number
+  output: number
+  readX?: number
+  long?: { over: number; input: number; output: number }
+}
+
+/** A version that is not followed by another version digit, so `opus-5` does not match `opus-5-5`. */
+const END = String.raw`(?![-.]?\d)`
+/** The same, but also allowing a dated snapshot (`-20250514`). */
+const DATED = String.raw`(?:-20\d{6})?(?![-.]?\d)`
+
+/**
+ * List prices of the models this file knows. A model not listed here is shown
+ * with its tokens but no dollar figure (`unpriced`), rather than a guessed one.
+ */
+const PRICES: [RegExp, Price][] = [
+  [new RegExp(`claude-(fable|mythos)-5-2${END}`), { input: 8, output: 40, readX: 0.025 }],
+  [new RegExp(`claude-(fable|mythos)-5-1${END}`), { input: 10, output: 50, readX: 0.025 }],
+  [new RegExp(`claude-fable-5${END}`), { input: 10, output: 50 }],
+  [new RegExp(`claude-opus-5-5${END}`), { input: 4, output: 20, readX: 0.05 }],
+  [new RegExp(`claude-opus-5${END}`), { input: 5, output: 25 }],
+  [new RegExp(`claude-opus-4-[5-8]${DATED}`), { input: 5, output: 25 }],
+  [new RegExp(`claude-opus-4(-1)?${DATED}`), { input: 15, output: 75 }],
+  [new RegExp(`claude-sonnet-5-5${END}`), { input: 2, output: 10, readX: 0.05 }],
+  [new RegExp(`claude-sonnet-5${END}`), { input: 2, output: 10 }],
+  [new RegExp(`claude-sonnet-4(-[56])?${DATED}`), { input: 3, output: 15 }],
+  [new RegExp(`claude-haiku-5-5${END}`), { input: 0.1, output: 0.5, long: { over: 100_000, input: 0.5, output: 2.5 } }],
+  [new RegExp(`claude-haiku-4-5${DATED}`), { input: 1, output: 5 }],
+  [/claude-3-5-haiku/, { input: 0.8, output: 4 }],
+]
+
+/** Cache multipliers on the input price: reads a tenth (unless the model sets `readX`), writes 1.25× (5m TTL) or 2× (1h TTL). */
+export const CACHE_READ_X = 0.1
+export const CACHE_WRITE_5M_X = 1.25
+export const CACHE_WRITE_1H_X = 2
+
+/** When the PRICES table was last checked against Anthropic's list prices. The Models card shows it. */
+export const PRICES_AS_OF = '2026-12-20'
+/** How far our cost may sit from Claude Code's, as a fraction of ours, before a model is flagged as stale. */
+export const PRICE_TOLERANCE = 0.15
+/** Below this many dollars on Claude Code's side, the two figures are too small to compare. */
+export const PRICE_MIN_USD = 0.01
+
+export type PriceCheck = { model: string; ccUsd: number; ourUsd: number; ratio: number; stale: boolean }
+
+/** What the requests of one model cost at our list prices, or undefined when that model has no price. */
+export function turnsCost(model: string, turns: readonly UsageRow[]): number | undefined {
+  let usd = 0
+  for (const t of turns) {
+    const c = costOf(model, t)
+    if (c === undefined) return undefined
+    usd += c
+  }
+  return usd
+}
+
+/**
+ * Compares Claude Code's dollars with ours for the same requests. Undefined when
+ * there is too little to judge; `stale` when the two differ by more than the tolerance.
+ */
+export function priceCheck(model: string, ccUsd: number, ourUsd: number): PriceCheck | undefined {
+  if (ccUsd < PRICE_MIN_USD || ourUsd <= 0) return undefined
+  const ratio = ccUsd / ourUsd
+  return { model, ccUsd, ourUsd, ratio, stale: Math.abs(ratio - 1) > PRICE_TOLERANCE }
+}
+
+export function priceOf(model: string): Price | undefined {
+  return PRICES.find(([re]) => re.test(model))?.[1]
+}
+
+/** What one request cost at the model's list price, or undefined when the price is not known. */
+export function costOf(model: string, u: UsageRow): number | undefined {
+  const p = priceOf(model)
+  if (!p) return undefined
+  const fresh = u.input_tokens ?? 0
+  const read = u.cache_read_input_tokens ?? 0
+  const write = u.cache_creation_input_tokens ?? 0
+  const write1h = Math.min(u.ephemeral_1h_input_tokens ?? 0, write)
+  const rate = p.long && fresh + read + write > p.long.over ? p.long : p
+  const usd =
+    fresh * rate.input +
+    read * rate.input * (p.readX ?? CACHE_READ_X) +
+    (write - write1h) * rate.input * CACHE_WRITE_5M_X +
+    write1h * rate.input * CACHE_WRITE_1H_X +
+    (u.output_tokens ?? 0) * rate.output
+  return usd / 1_000_000
+}
+
+function emptyModelUse(model: string): TraceModelUse {
+  return { model, requests: 0, input: 0, read: 0, write: 0, write1h: 0, output: 0, costUsd: 0, unpriced: false, lastAt: 0 }
+}
+
+/** Adds one request to its model's row. Rows are kept newest first. */
+export function addModelUse(list: readonly TraceModelUse[], u: UsageRow, at: number): TraceModelUse[] {
+  const model = u.model || 'unknown'
+  const old = list.find(m => m.model === model) ?? emptyModelUse(model)
+  const cost = costOf(model, u)
+  const write = u.cache_creation_input_tokens ?? 0
+  const next: TraceModelUse = {
+    model,
+    requests: old.requests + 1,
+    input: old.input + (u.input_tokens ?? 0),
+    read: old.read + (u.cache_read_input_tokens ?? 0),
+    write: old.write + write,
+    write1h: old.write1h + Math.min(u.ephemeral_1h_input_tokens ?? 0, write),
+    output: old.output + (u.output_tokens ?? 0),
+    costUsd: old.costUsd + (cost ?? 0),
+    unpriced: old.unpriced || cost === undefined,
+    lastAt: Math.max(old.lastAt, at),
+  }
+  return [next, ...list.filter(m => m.model !== model)]
+}
+
+/** Two sets of model rows added up, model by model: history first, then what was seen live. */
+export function mergeModels(a: readonly TraceModelUse[], b: readonly TraceModelUse[]): TraceModelUse[] {
+  let acc = [...a]
+  for (const m of b) {
+    const old = acc.find(x => x.model === m.model)
+    if (!old) {
+      acc = [m, ...acc]
+      continue
+    }
+    const next: TraceModelUse = {
+      model: m.model,
+      requests: old.requests + m.requests,
+      input: old.input + m.input,
+      read: old.read + m.read,
+      write: old.write + m.write,
+      write1h: old.write1h + m.write1h,
+      output: old.output + m.output,
+      costUsd: old.costUsd + m.costUsd,
+      unpriced: old.unpriced || m.unpriced,
+      lastAt: Math.max(old.lastAt, m.lastAt),
+    }
+    acc = [next, ...acc.filter(x => x.model !== m.model)]
+  }
+  return acc
+}
+
+/** The model of the latest request: the current one. Undefined before any request. */
+export function currentModel(list: readonly TraceModelUse[]): string | undefined {
+  let best: TraceModelUse | undefined
+  for (const m of list) if (!best || m.lastAt > best.lastAt) best = m
+  return best?.model
+}
+
 export type Heat = { label: string; color: string; frac: number; ttlMs: number; leftMs: number }
 
 export function heatOf(c: TraceCache, now: number): Heat {
@@ -776,6 +931,10 @@ export type TaskRecord = {
   cwd: string
   /** The error text of a failed call. */
   error?: string
+  /** What the assistant wrote just before the call (its stated reason for it). */
+  intent?: string
+  /** The user's message that started the turn the call belongs to. */
+  request?: string
 }
 
 export type UsageRecord = { at: number; usage: UsageRow }
@@ -784,22 +943,40 @@ export type Parsed = {
   tasks: TaskRecord[]
   usage: UsageRecord[]
   skills: { name: string; at: number; source: string }[]
+  /** Calls made but without a result yet (still running when the text ended). */
+  pending: { id: string; intent?: string; request?: string }[]
 }
 
 type Row = {
   type?: string
   timestamp?: string
   cwd?: string
+  isMeta?: boolean
   message?: { id?: string; model?: string; content?: unknown; usage?: Record<string, unknown> }
 }
 
+/** A user's message as plain text: tags such as a slash command's name are dropped. */
+export function promptText(s: string): string {
+  return oneLine(s.replace(/<\/?[a-zA-Z][\w-]*>/g, ' '), MAX_REQUEST)
+}
+
+export const MAX_INTENT = 1500
+export const MAX_REQUEST = 500
+
 /** Reads the session's JSONL transcript into task, usage and skill records. */
 export function parseTranscript(text: string, before = Infinity): Parsed {
-  const uses = new Map<string, { tool: string; args: Record<string, unknown>; at: number; cwd: string }>()
+  const uses = new Map<
+    string,
+    { tool: string; args: Record<string, unknown>; at: number; cwd: string; intent?: string; request?: string }
+  >()
   const tasks: TaskRecord[] = []
   const usage: UsageRecord[] = []
   const skills: Parsed['skills'] = []
   const seenMsg = new Set<string>()
+  const seenText = new Set<string>()
+  // The user's last message, and the assistant's text since the last tool result.
+  let request = ''
+  let narration = ''
   for (const line of text.split('\n')) {
     if (!line.startsWith('{')) continue
     let row: Row
@@ -831,14 +1008,35 @@ export function parseTranscript(text: string, before = Infinity): Parsed {
       }
       if (Array.isArray(content)) {
         for (const b of content as Record<string, unknown>[]) {
+          // Each text block is its own row with the same message id: keep each once.
+          if (b?.type === 'text' && typeof b.text === 'string') {
+            const key = `${id ?? ''}\n${b.text}`
+            if (!seenText.has(key)) {
+              seenText.add(key)
+              narration = narration ? `${narration}\n${b.text}` : b.text
+            }
+          }
           if (b?.type === 'tool_use' && typeof b.id === 'string') {
             const args = (b.input ?? {}) as Record<string, unknown>
-            uses.set(b.id, { tool: String(b.name), args, at, cwd: row.cwd ?? '' })
+            uses.set(b.id, {
+              tool: String(b.name),
+              args,
+              at,
+              cwd: row.cwd ?? '',
+              intent: cap(narration.trim(), MAX_INTENT) || undefined,
+              request: request || undefined,
+            })
           }
         }
       }
     } else if (row.type === 'user' && Array.isArray(content)) {
-      for (const b of content as Record<string, unknown>[]) {
+      const blocks = content as Record<string, unknown>[]
+      if (blocks.some(b => b?.type === 'tool_result')) narration = ''
+      for (const b of blocks) {
+        if (b?.type === 'text' && typeof b.text === 'string' && !row.isMeta) {
+          request = promptText(b.text)
+          narration = ''
+        }
         if (b?.type !== 'tool_result' || typeof b.tool_use_id !== 'string') continue
         const use = uses.get(b.tool_use_id)
         if (!use) continue
@@ -852,6 +1050,8 @@ export function parseTranscript(text: string, before = Infinity): Parsed {
           isError: b.is_error === true,
           cwd: use.cwd,
           error: b.is_error === true ? resultText(b.content) : undefined,
+          intent: use.intent,
+          request: use.request,
         })
         if (use.tool === 'Skill' && typeof use.args.skill === 'string') {
           skills.push({ name: use.args.skill, at: use.at, source: 'tool' })
@@ -860,9 +1060,14 @@ export function parseTranscript(text: string, before = Infinity): Parsed {
     } else if (row.type === 'user' && typeof content === 'string') {
       const m = /<command-name>\/?([^<\s]+)<\/command-name>/.exec(content)
       if (m?.[1]) skills.push({ name: m[1], at, source: 'slash' })
+      if (!row.isMeta) {
+        request = promptText(content)
+        narration = ''
+      }
     }
   }
-  return { tasks, usage, skills }
+  const pending = [...uses].map(([callId, u]) => ({ id: callId, intent: u.intent, request: u.request }))
+  return { tasks, usage, skills, pending }
 }
 
 // ---------------------------------------------------------------- agents

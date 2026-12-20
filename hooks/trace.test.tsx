@@ -2,6 +2,13 @@ import { expect, mock, test } from 'claude-code/testing'
 
 import {
   READ_CHUNK,
+  addModelUse,
+  costOf,
+  currentModel,
+  mergeModels,
+  PRICE_TOLERANCE,
+  priceCheck,
+  turnsCost,
   addUsage,
   bumpMcp,
   bumpSkill,
@@ -19,6 +26,7 @@ import {
   mergeTasks,
   openDirArgv,
   parseTranscript,
+  promptText,
   scriptsInCommand,
   EMPTY_CACHE,
   revealArgv,
@@ -103,6 +111,13 @@ const TRANSCRIPT = [
 ]
   .map(r => JSON.stringify(r))
   .join('\n')
+
+
+/** Whether a number matches to `digits` decimal places (the test runner has no toBeCloseTo). */
+function near(actual: number | undefined, expected: number, digits = 2) {
+  expect(actual).toBeTruthy()
+  expect(Math.abs((actual ?? NaN) - expected) < 10 ** -digits / 2).toBe(true)
+}
 
 test('the transcript parses into tasks, usage and skills', async () => {
   const p = parseTranscript(TRANSCRIPT)
@@ -490,7 +505,169 @@ test('history and live values merge without losing or double counting', async ()
   expect(cache.history.length).toBe(2)
 })
 
+test('a model is priced from its list price, and a model with no known price is not guessed', () => {
+  // Haiku 4.5: $1 in, $5 out per million. 1M fresh input + 1M output = $6.
+  const u = { input_tokens: 1_000_000, output_tokens: 1_000_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  near(costOf('claude-haiku-4-5-20251001', u), 6, 6)
+  // Cache reads at a tenth of the input price, writes at 1.25x (5m) or 2x (1h).
+  const cached = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 1_000_000, ephemeral_1h_input_tokens: 1_000_000 }
+  near(costOf('claude-haiku-4-5', cached), 0.1 + 2, 6)
+  near(costOf('claude-haiku-4-5', { ...cached, ephemeral_1h_input_tokens: 0 }), 0.1 + 1.25, 6)
+  // A model this file does not price has no cost at all.
+  expect(costOf('claude-haiku-9-9', u)).toBeUndefined()
+})
+
+test('newer models are priced, version by version, with their own cache-read discount', () => {
+  const u = { input_tokens: 1_000_000, output_tokens: 1_000_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  const read = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 0 }
+  // Opus 5.5 is $4/$20 and must not fall into Opus 5's $5/$25.
+  near(costOf('claude-opus-5-5', u), 24, 6)
+  near(costOf('claude-opus-5', u), 30, 6)
+  // Opus 4.6–4.8 are $5/$25, not the $15/$75 of Opus 4 and 4.1.
+  near(costOf('claude-opus-4-6', u), 30, 6)
+  near(costOf('claude-opus-4-8', u), 30, 6)
+  near(costOf('claude-opus-4-20250514', u), 90, 6)
+  near(costOf('claude-opus-4-1-20250805', u), 90, 6)
+  near(costOf('claude-sonnet-5-5', u), 12, 6)
+  near(costOf('claude-sonnet-4-6', u), 18, 6)
+  near(costOf('claude-fable-5-2', u), 48, 6)
+  // Cache reads: 0.05× on Opus 5.5 ($0.20), 0.025× on Fable 5.2 ($0.20), 0.1× on Opus 5 ($0.50).
+  near(costOf('claude-opus-5-5', read), 0.2, 6)
+  near(costOf('claude-fable-5-2', read), 0.2, 6)
+  near(costOf('claude-opus-5', read), 0.5, 6)
+  // Haiku 5.5: $0.10/$0.50 up to a 100K prompt, $0.50/$2.50 above it.
+  const small = { input_tokens: 50_000, output_tokens: 1_000, cache_read_input_tokens: 50_000, cache_creation_input_tokens: 0 }
+  near(costOf('claude-haiku-5-5', small), (50_000 * 0.1 + 50_000 * 0.01 + 1_000 * 0.5) / 1e6, 9)
+  const big = { ...small, cache_read_input_tokens: 50_001 }
+  near(costOf('claude-haiku-5-5', big), (50_000 * 0.5 + 50_001 * 0.05 + 1_000 * 2.5) / 1e6, 9)
+})
+
+test('per-model rows add up request by request, and the newest answer is the current model', () => {
+  const haiku = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'claude-haiku-4-5' }
+  const opus5 = { ...haiku, model: 'claude-opus-9-9' }
+  let rows = addModelUse([], haiku, 1)
+  rows = addModelUse(rows, opus5, 2)
+  rows = addModelUse(rows, haiku, 3)
+  expect(currentModel(rows)).toBe('claude-haiku-4-5')
+  const h = rows.find(m => m.model === 'claude-haiku-4-5')!
+  expect(h.requests).toBe(2)
+  expect(h.input).toBe(20)
+  expect(h.lastAt).toBe(3)
+  expect(h.unpriced).toBe(false)
+  const o = rows.find(m => m.model === 'claude-opus-9-9')!
+  expect(o.unpriced).toBe(true)
+  expect(o.costUsd).toBe(0)
+  expect(o.output).toBe(5)
+  // Switching to the other model makes it current again.
+  expect(currentModel(addModelUse(rows, opus5, 4))).toBe('claude-opus-9-9')
+  // History and live rows add up model by model.
+  const merged = mergeModels(addModelUse([], haiku, 1), addModelUse([], haiku, 9))
+  expect(merged).toHaveLength(1)
+  expect(merged[0]?.requests).toBe(2)
+  expect(merged[0]?.lastAt).toBe(9)
+})
+
+test('a list price is flagged stale only when Claude Code differs from it by more than the tolerance', () => {
+  const u = { input_tokens: 1_000_000, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  // Haiku 4.5 at $1 per million input: ours is $1.
+  near(turnsCost('claude-haiku-4-5', [u]), 1, 6)
+  expect(turnsCost('claude-haiku-9-9', [u])).toBeUndefined()
+  // Within the tolerance: not stale. Outside it: stale, with the ratio shown.
+  expect(priceCheck('claude-haiku-4-5', 1.1, 1)?.stale).toBe(false)
+  const off = priceCheck('claude-haiku-4-5', 1.3, 1)
+  expect(off?.stale).toBe(true)
+  near(off?.ratio, 1.3, 6)
+  expect(PRICE_TOLERANCE).toBeGreaterThan(0)
+  expect(priceCheck('claude-haiku-4-5', 0.005, 0.004)).toBeUndefined()
+  expect(priceCheck('claude-haiku-4-5', 1, 0)).toBeUndefined()
+})
+
 test('an app bundle is shown, never launched', async () => {
   expect(openDirArgv('macos', '/Applications/Foo.app')).toEqual(['open', '-R', '/Applications/Foo.app'])
   expect(openDirArgv('macos', '/Users/me/dir')).toEqual(['open', '/Users/me/dir'])
+})
+
+test('the text before a call is its intent, the message that started the turn is its request', async () => {
+  const rows = [
+    { type: 'user', timestamp: iso(0), message: { role: 'user', content: 'Why is the build slow?' } },
+    {
+      type: 'assistant',
+      timestamp: iso(1000),
+      message: { id: 'a1', content: [{ type: 'text', text: 'I will time the build first.' }] },
+    },
+    {
+      type: 'assistant',
+      timestamp: iso(1100),
+      message: { id: 'a1', content: [{ type: 'tool_use', id: 'u1', name: 'Bash', input: { command: 'make' } }] },
+    },
+    {
+      type: 'user',
+      timestamp: iso(9000),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'u1', content: 'done' }] },
+    },
+    {
+      type: 'assistant',
+      timestamp: iso(9100),
+      message: { id: 'a2', content: [{ type: 'tool_use', id: 'u2', name: 'Bash', input: { command: 'ls' } }] },
+    },
+    {
+      type: 'user',
+      timestamp: iso(9500),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'u2', content: 'ok' }] },
+    },
+    {
+      type: 'assistant',
+      timestamp: iso(9600),
+      message: { id: 'a3', content: [{ type: 'tool_use', id: 'u3', name: 'Read', input: { file_path: '/x' } }] },
+    },
+  ]
+  const p = parseTranscript(rows.map(r => JSON.stringify(r)).join('\n'))
+  const u1 = p.tasks.find(t => t.id === 'u1')
+  expect(u1?.intent).toBe('I will time the build first.')
+  expect(u1?.request).toBe('Why is the build slow?')
+  // A call made after a result has no text of its own before it: no intent, but the same request.
+  expect(p.tasks.find(t => t.id === 'u2')?.intent).toBeUndefined()
+  expect(p.tasks.find(t => t.id === 'u2')?.request).toBe('Why is the build slow?')
+  // A call still running has no result yet: it is pending, with its intent.
+  expect(p.pending).toEqual([{ id: 'u3', intent: undefined, request: 'Why is the build slow?' }])
+  expect(promptText('<command-name>/review</command-name> the   diff')).toBe('/review the diff')
+})
+
+test('a live call shows the request and the text written before it, above its code', async ($, on) => {
+  const clock = mock.clock(on)
+  await clock.set(T0 + 120_000)
+  const live = [
+    { type: 'user', timestamp: iso(100_000), message: { role: 'user', content: 'Speed up the tests' } },
+    {
+      type: 'assistant',
+      timestamp: iso(101_000),
+      message: { id: 'm9', content: [{ type: 'text', text: 'Running the suite to see the slow ones.' }] },
+    },
+    {
+      type: 'assistant',
+      timestamp: iso(101_100),
+      message: { id: 'm9', content: [{ type: 'tool_use', id: 'live1', name: 'Bash', input: { command: 'npm test' } }] },
+    },
+  ]
+    .map(r => JSON.stringify(r))
+    .join('\n')
+  const text = `${live}\n`
+  on('command.register', () => ({ value: { command: 'trace' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.info', () => ({ value: { transcriptPath: '/home/me/.claude/projects/p/live.jsonl', platform: 'linux' } }))
+  on('fs.stat', (_, e) => ({
+    value: { kind: 'file', size: new TextEncoder().encode(text).length, mtimeMs: 0, isLink: false, realPath: String((e as { path?: string }).path ?? '') },
+  }))
+  on('fs.read', fsRead(() => text))
+  on('tool.call', () => ({ result: {} }))
+
+  await $.tool.call({ tool: 'Bash', tool_use_id: 'live1', command: 'npm test' } as never)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'task-live1' })
+  expect(await ui.find({ type: 'Text', text: /You asked: Speed up the tests/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: 'Running the suite to see the slow ones.' })).toBeTruthy()
+  expect((await ui.find({ type: 'Code' }))?.text).toBe('npm test')
+  await ui.unmount()
 })

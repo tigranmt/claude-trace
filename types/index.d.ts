@@ -12,6 +12,10 @@ export type TraceTask = {
   durationMs: number
   isError: boolean
   agentId?: string
+  /** What the assistant wrote just before the call: its stated reason for it. Absent when it wrote nothing. */
+  intent?: string
+  /** The user's message that started the turn the call belongs to. */
+  request?: string
 }
 
 export type TraceTaskStats = {
@@ -62,6 +66,39 @@ export type TraceCache = {
   /** Hit % of the last 32 requests, oldest first. */
   history: number[]
   model: string
+}
+
+/**
+ * Everything the main thread sent to one model this session. Cost is an
+ * estimate from the token counts and the model's list price; `unpriced` is
+ * set when no price is known for the model, and then `costUsd` leaves it out.
+ */
+export type TraceModelUse = {
+  model: string
+  requests: number
+  input: number
+  read: number
+  write: number
+  /** The part of `write` that was the 1h cache TTL. */
+  write1h: number
+  output: number
+  costUsd: number
+  unpriced: boolean
+  /** When the model last answered. The model with the latest one is the current model. */
+  lastAt: number
+}
+
+/** One model's cost as Claude Code counts it against ours, when the two disagree too much. */
+export type TracePriceCheck = {
+  model: string
+  /** Claude Code's dollars for the requests compared. */
+  ccUsd: number
+  /** The same requests at our list prices. */
+  ourUsd: number
+  /** Claude Code's figure over ours. */
+  ratio: number
+  /** True when the ratio is outside the tolerance: the list price here may be out of date. */
+  stale: boolean
 }
 
 export type TraceCategory = { name: string; tokens: number; kind: string }
@@ -127,6 +164,7 @@ declare module 'claude-code' {
       skills: Shaped<TraceSkill[]>
       mcp: Shaped<TraceMcp[]>
       cache: Shaped<TraceCache>
+      models: Shaped<TraceModelUse[]>
       usage: Shaped<TraceUsage>
       expanded: Shaped<string>
       now: Shaped<number>
@@ -135,6 +173,8 @@ declare module 'claude-code' {
       historyNote: Shaped<string>
       agents: Shaped<TraceAgent[]>
       failures: Shaped<TraceFailure[]>
+      /** Per model, Claude Code's cost against ours, for the models that were comparable. */
+      prices: Shaped<TracePriceCheck[]>
     }
   }
 }
