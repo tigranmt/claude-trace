@@ -8,7 +8,9 @@ import type {
   TraceFailure,
   TraceFile,
   TraceMcp,
+  TraceModelUse,
   TraceSkill,
+  TracePriceCheck,
   TraceTask,
   TraceTaskStats,
   TraceUsage,
@@ -24,9 +26,15 @@ import {
   type TaskRecord,
   type UsageRow,
   addAgentLines,
+  addModelUse,
   addStats,
   addUsage,
   agentStats,
+  PRICES_AS_OF,
+  currentModel,
+  mergeModels,
+  priceCheck,
+  turnsCost,
   argsOf,
   baseName,
   bumpMcp,
@@ -89,12 +97,13 @@ const MAX_SUB_FILES = 30
 
 // Bump a tag when that value's fields change: old stored values are then
 // read as the initial value instead of a stale shape.
-const tasksA = atom({ plugin: 'cc-trace', key: 'tasks' } as const, [], { shape: 'tasks-1' })
+const tasksA = atom({ plugin: 'cc-trace', key: 'tasks' } as const, [], { shape: 'tasks-2' })
 const statsA = atom({ plugin: 'cc-trace', key: 'stats' } as const, EMPTY_STATS, { shape: 'stats-1' })
 const filesA = atom({ plugin: 'cc-trace', key: 'files' } as const, [], { shape: 'files-2' })
 const skillsA = atom({ plugin: 'cc-trace', key: 'skills' } as const, [], { shape: 'skills-1' })
 const mcpA = atom({ plugin: 'cc-trace', key: 'mcp' } as const, [], { shape: 'mcp-1' })
 const cacheA = atom({ plugin: 'cc-trace', key: 'cache' } as const, EMPTY_CACHE, { shape: 'cache-1' })
+const modelsA = atom({ plugin: 'cc-trace', key: 'models' } as const, [] as TraceModelUse[], { shape: 'models-1' })
 const usageA = atom({ plugin: 'cc-trace', key: 'usage' } as const, undefined as unknown as TraceUsage, {
   shape: 'usage-1',
 })
@@ -104,6 +113,7 @@ const noticeA = atom({ plugin: 'cc-trace', key: 'notice' } as const, '', { shape
 const historyNoteA = atom({ plugin: 'cc-trace', key: 'historyNote' } as const, '', { shape: 'history-note-1' })
 const agentsA = atom({ plugin: 'cc-trace', key: 'agents' } as const, [], { shape: 'agents-1' })
 const failuresA = atom({ plugin: 'cc-trace', key: 'failures' } as const, [], { shape: 'failures-1' })
+const pricesA = atom({ plugin: 'cc-trace', key: 'prices' } as const, [] as TracePriceCheck[], { shape: 'prices-1' })
 
 /** Everything the cards show but the context, the agents and the usage figures. */
 type Summary = {
@@ -114,6 +124,7 @@ type Summary = {
   mcp: TraceMcp[]
   skills: TraceSkill[]
   cache: TraceCache
+  models: TraceModelUse[]
 }
 
 const emptySummary = (): Summary => ({
@@ -124,6 +135,7 @@ const emptySummary = (): Summary => ({
   mcp: [],
   skills: [],
   cache: EMPTY_CACHE,
+  models: [],
 })
 
 // Module state: lost on reload, which re-reads the transcript anyway.
@@ -144,6 +156,10 @@ const agentCache = new Map<
   string,
   { size: number; end: number; acc: AgentAcc; meta: Record<string, unknown>; agent: TraceAgent }
 >()
+// Agents seen this session, and for each one whose requests all went to one model: what it cost by
+// Claude Code and at our prices. Kept after an agent leaves the list, so its cost is not lost.
+const seenAgents = new Set<string>()
+const agentPrices = new Map<string, { model: string; ccUsd: number; ourUsd: number }>()
 let timers: { cancel: () => void }[] = []
 
 /**
@@ -217,6 +233,8 @@ function taskOf(rec: TaskRecord): TraceTask {
     durationMs: rec.durationMs,
     isError: rec.isError,
     agentId: rec.agentId,
+    intent: rec.intent,
+    request: rec.request,
   }
 }
 
@@ -247,6 +265,7 @@ async function publish($: EngineInterface) {
   await update($, mcpA, () => mergeMcp(h.mcp, live.mcp))
   await update($, skillsA, () => mergeSkills(h.skills, live.skills))
   await update($, cacheA, () => mergeCache(h.cache, live.cache))
+  await update($, modelsA, () => mergeModels(h.models, live.models))
 }
 
 /** A file's bytes from `from` to `size`, as whole lines of text, read in pieces. */
@@ -263,6 +282,39 @@ function readText(
     size,
     opts,
   )
+}
+
+/** The end of a transcript is enough for one call's cue: its text is written just before the call. */
+const CUE_TAIL = 512 * 1024
+
+/**
+ * What the assistant wrote before a call and the request that started its turn,
+ * read from the end of the transcript that holds the call (the session's, or
+ * the subagent's). Empty when the transcript does not show the call (yet).
+ */
+async function cueOf(
+  $: EngineInterface,
+  id: string,
+  agentId?: string,
+): Promise<{ intent?: string; request?: string }> {
+  try {
+    // Loaded mid-session (a plugin reload), no session start has set the path yet.
+    if (!transcriptPath) transcriptPath = (await $.session.info()).transcriptPath ?? ''
+    if (!transcriptPath) return {}
+    let path = transcriptPath
+    if (agentId) {
+      const dir = subagentsDir(transcriptPath)
+      const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/'
+      path = `${dir}${sep}agent-${agentId}.jsonl`
+    }
+    const size = (await $.fs.stat(path)).size
+    const { text } = await readText($, path, Math.max(0, size - CUE_TAIL), size)
+    const p = parseTranscript(text)
+    const hit = p.tasks.find(t => t.id === id) ?? p.pending.find(t => t.id === id)
+    return hit ? { intent: hit.intent, request: hit.request } : {}
+  } catch {
+    return {}
+  }
 }
 
 /**
@@ -307,7 +359,10 @@ async function readHistory($: EngineInterface, size: number): Promise<{ summary:
   let summary = emptySummary()
   for (const t of tasks) summary = addTask(summary, t, filesById.get(t.id) ?? [])
   for (const s of skills.sort((a, b) => a.at - b.at)) summary.skills = bumpSkill(summary.skills, s.name, s.at, s.source)
-  for (const u of parsed.usage) summary.cache = addUsage(summary.cache, u.usage, u.at)
+  for (const u of parsed.usage) {
+    summary.cache = addUsage(summary.cache, u.usage, u.at)
+    summary.models = addModelUse(summary.models, u.usage, u.at)
+  }
 
   const notes = [
     cut ? 'only the last part of a very large transcript was read' : '',
@@ -381,8 +436,49 @@ async function refreshUsage($: EngineInterface) {
       platform,
     }
     await update($, usageA, () => value)
+    await checkPrices($, u.cost?.usd, u.cost?.hasUnknownPrice === true)
   } catch {
     // The figures stay as last read.
+  }
+}
+
+/**
+ * Compares Claude Code's cost with ours, model by model, and keeps the models whose list
+ * price looks stale. A subagent's requests each name their model, so its figure is exact
+ * when it used one model. The main thread is compared only when it used one model and no
+ * agent has run: then Claude Code's session figure is all its own.
+ */
+async function checkPrices($: EngineInterface, usd: number | undefined, unknownPrice: boolean) {
+  try {
+    for (const a of await $.agent.list()) {
+      seenAgents.add(a.id)
+      const models = new Set((a.usage ?? []).map(t => t.model))
+      const model = models.size === 1 ? [...models][0] : undefined
+      const ourUsd = model && a.usage ? turnsCost(model, a.usage) : undefined
+      if (!a.cost || a.cost.hasUnknownPrice || model === undefined || ourUsd === undefined) {
+        agentPrices.delete(a.id)
+        continue
+      }
+      agentPrices.set(a.id, { model, ccUsd: a.cost.usd, ourUsd })
+    }
+    const samples = new Map<string, { cc: number; ours: number }>()
+    const add = (model: string, cc: number, ours: number) => {
+      const old = samples.get(model) ?? { cc: 0, ours: 0 }
+      samples.set(model, { cc: old.cc + cc, ours: old.ours + ours })
+    }
+    for (const p of agentPrices.values()) add(p.model, p.ccUsd, p.ourUsd)
+    const rows = await read($, modelsA)
+    if (seenAgents.size === 0 && usd !== undefined && !unknownPrice && rows?.length === 1 && !rows[0].unpriced) {
+      add(rows[0].model, usd, rows[0].costUsd)
+    }
+    const checks: TracePriceCheck[] = []
+    for (const [model, s] of samples) {
+      const c = priceCheck(model, s.cc, s.ours)
+      if (c) checks.push(c)
+    }
+    await update($, pricesA, () => checks)
+  } catch {
+    // The checks stay as last made.
   }
 }
 
@@ -609,6 +705,8 @@ export const register: Register = on => {
     live = emptySummary()
     inFlight.clear()
     agentCache.clear()
+    seenAgents.clear()
+    agentPrices.clear()
     // A "running" figure stored by an earlier load (one that stopped mid-call) is stale.
     await setRunning($)
     await $.command.register({
@@ -662,6 +760,7 @@ export const register: Register = on => {
       try {
         const end = await $.clock.now()
         const raw = e as unknown as Record<string, unknown>
+        const cue = await cueOf($, e.tool_use_id, e.agentId)
         const rec: TaskRecord = {
           id: e.tool_use_id,
           tool: String(e.tool),
@@ -672,6 +771,8 @@ export const register: Register = on => {
           agentId: e.agentId,
           cwd,
           error: failMessage(result),
+          intent: cue.intent,
+          request: cue.request,
         }
         const files = await resolveFiles($, rec)
         await serial(async () => {
@@ -715,8 +816,9 @@ export const register: Register = on => {
         const at = await $.clock.now()
         const u = r.usage as UsageRow
         await serial(async () => {
-          live = { ...live, cache: addUsage(live.cache, u, at) }
+          live = { ...live, cache: addUsage(live.cache, u, at), models: addModelUse(live.models, u, at) }
           await update($, cacheA, () => mergeCache(history?.cache ?? EMPTY_CACHE, live.cache))
+          await update($, modelsA, () => mergeModels(history?.models ?? [], live.models))
         })
       }
     } catch {
@@ -751,18 +853,20 @@ export const register: Register = on => {
     const cols = Math.max(32, e.props.bodyColumns ?? e.viewport?.columns ?? 60)
     const inner = cols - 4
 
-    const [tasks, stats, files, skills, mcp, cache, usage, expanded, tick, notice, agents] = await Promise.all([
+    const [tasks, stats, files, skills, mcp, cache, models, usage, expanded, tick, notice, agents, prices] = await Promise.all([
       read($, tasksA),
       read($, statsA),
       read($, filesA),
       read($, skillsA),
       read($, mcpA),
       read($, cacheA),
+      read($, modelsA),
       read($, usageA),
       read($, expandedA),
       read($, nowA),
       read($, noticeA),
       read($, agentsA),
+      read($, pricesA),
     ])
     const historyNote = await read($, historyNoteA)
     const now = Math.max(tick ?? 0, usage?.updatedAt ?? 0, await $.clock.now())
@@ -879,6 +983,69 @@ export const register: Register = on => {
       ),
     )
 
+    // ------------------------------------------------ models
+    // Newest first. The model of the latest request is CURRENT; every other
+    // model used this session is ACTIVE, and its cost stays where it stopped
+    // until it is used again.
+    const modelRows = [...(models ?? [])].sort((a, b) => b.lastAt - a.lastAt)
+    const curModel = currentModel(modelRows)
+    const pricedUsd = modelRows.reduce((n, m) => n + m.costUsd, 0)
+    const unpricedN = modelRows.filter(m => m.unpriced).length
+    const modelsCard = card(
+      '◆ MODELS',
+      C.cyan,
+      modelRows.length ? `${modelRows.length} used this session` : '',
+      modelRows.length ? (
+        <Box flexDirection="column">
+          {modelRows.map((m, i) => {
+            const isCur = m.model === curModel
+            const col = isCur ? C.green : C.slate
+            return (
+              <Box key={m.model} flexDirection="column" marginTop={i ? 1 : 0}>
+                <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                  <Text>
+                    <Text bold color={col}>
+                      {`${isCur ? '●' : '○'} ${shortModel(m.model)}`}
+                    </Text>
+                    <Text color={col}>{isCur ? '  CURRENT' : '  ACTIVE'}</Text>
+                  </Text>
+                  {m.unpriced ? (
+                    <Text color={C.amber}>unpriced</Text>
+                  ) : (
+                    <Text>
+                      <Text bold color={C.green}>
+                        {fmtUsd(m.costUsd)}
+                      </Text>
+                      <Text dimColor> so far</Text>
+                    </Text>
+                  )}
+                </Box>
+                {dim(
+                  `${m.requests} request${m.requests === 1 ? '' : 's'}  ·  fresh ${fmtTok(m.input)}  ·  cached ${fmtTok(
+                    m.read,
+                  )}  ·  writes ${fmtTok(m.write)}${m.write1h ? ` (${fmtTok(m.write1h)} 1h)` : ''}  ·  output ${fmtTok(m.output)}`,
+                )}
+                {(() => {
+                  const c = prices?.find(p => p.model === m.model && p.stale)
+                  return c ? (
+                    <Text color={C.amber}>
+                      {`⚠ list price may be stale  ·  Claude Code ${fmtUsd(c.ccUsd)} vs ${fmtUsd(c.ourUsd)} at ours`}
+                    </Text>
+                  ) : null
+                })()}
+                {dim(`last request ${fmtAgo(now - m.lastAt)}`)}
+              </Box>
+            )
+          })}
+          <Text dimColor>
+            {`all priced models ${fmtUsd(pricedUsd)}${unpricedN ? `  ·  ${unpricedN} unpriced, tokens only` : ''}  ·  list prices as of ${PRICES_AS_OF}`}
+          </Text>
+        </Box>
+      ) : (
+        dim('No model request seen yet.')
+      ),
+    )
+
     // ------------------------------------------------ cache
     const c = cache ?? EMPTY_CACHE
     const heat = heatOf(c, now)
@@ -958,6 +1125,16 @@ export const register: Register = on => {
                   t.isError ? 'failed' : 'ok',
                   `${t.full.length} chars`,
                 ].join('  ·  '),
+              )}
+              {/* Why the call was made, in the assistant's own words, then the call itself. */}
+              {t.request ? dim(`You asked: ${t.request}`) : null}
+              {t.intent ? (
+                <Box flexDirection="column" marginY={1}>
+                  {dim('Intent')}
+                  <Text>{t.intent}</Text>
+                </Box>
+              ) : (
+                dim('No text from the assistant came before this call.')
               )}
               <Code source={t.full} language={t.lang} />
               {/* Only the desktop app draws a copy control on a Code block; elsewhere this button is the way to copy. */}
@@ -1172,6 +1349,7 @@ export const register: Register = on => {
       <Box flexDirection="column" paddingX={1}>
         {header}
         {costCard}
+        {modelsCard}
         {contextCard}
         {cacheCard}
         {tasksCard}
